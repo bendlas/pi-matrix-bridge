@@ -106,18 +106,26 @@ function verificationTracingLogger(): Logger {
       return String(part);
     }
   };
-  const capture = (...msg: unknown[]): void => {
+  const capture = (level: string) => (...msg: unknown[]): void => {
     // "OlmMachine" would match a naive /mac/ filter and flood the log.
     const text = msg.map(render).join(" ").replace(/machine/gi, "mchn");
-    if (!/verif|sas|mac/i.test(text)) return;
-    logVerification(`rust ${text.length > 900 ? `${text.slice(0, 900)}…` : text}`);
+    // Verification is the reason this log exists, but key uploads are exactly the
+    // part that fails silently: a rejected device-keys upload leaves a device that
+    // cannot be verified or used, and only the HTTP layer knows the status code.
+    const interesting =
+      level === "warn" ||
+      level === "error" ||
+      /verif|sas/i.test(text) ||
+      (/FetchHttpApi/.test(text) && /keys\/(upload|query|claim)|\[[^\]]*\s[45]\d\d\]/i.test(text));
+    if (!interesting) return;
+    logVerification(`rust ${level} ${text.length > 900 ? `${text.slice(0, 900)}…` : text}`);
   };
   const logger: Logger = {
-    trace: capture,
-    debug: capture,
-    info: capture,
-    warn: capture,
-    error: capture,
+    trace: capture("trace"),
+    debug: capture("debug"),
+    info: capture("info"),
+    warn: capture("warn"),
+    error: capture("error"),
     getChild: () => logger,
   };
   return logger;
@@ -152,6 +160,8 @@ export class MatrixProvider implements ITransportProvider {
   /** Last room we received a message in — used to surface TUI-only output in chat. */
   private lastChatId?: string;
   private errorHandler?: (error: Error) => void;
+  /** Last crypto problem reported to the user, so it is not repeated every 10 minutes. */
+  private reportedCryptoProblem?: string;
   private botUserId?: string;
   private botDeviceId?: string;
   private joinedRooms = new Set<string>();
@@ -359,8 +369,10 @@ export class MatrixProvider implements ITransportProvider {
 
     // Crypto can be broken while the sync loop looks perfectly healthy (a device
     // id reused by a new Olm account once made every one-time-key upload fail for
-    // 17 days, silently). Check it, once now and then periodically.
-    void this.checkCryptoHealth();
+    // 17 days, silently). Check it periodically — first after a grace period, so
+    // the SDK's initial key upload has had a chance to land.
+    const firstCheck = setTimeout(() => void this.checkCryptoHealth(), 10_000);
+    firstCheck.unref?.();
     this.cryptoHealthTimer = setInterval(() => void this.checkCryptoHealth(), 10 * 60_000);
     this.cryptoHealthTimer.unref?.();
   }
@@ -449,6 +461,16 @@ export class MatrixProvider implements ITransportProvider {
       const count = upload?.one_time_key_counts?.signed_curve25519 ?? 0;
       const problem = assessCryptoHealth({ local, server, oneTimeKeyCount: count });
       logVerification(formatCryptoHealth(count, problem));
+      if (problem && problem.kind !== this.reportedCryptoProblem) {
+        // Surface it once per distinct problem: E2EE is broken, and the user is
+        // the only one who can decide to rebuild the device.
+        this.reportedCryptoProblem = problem.kind;
+        this.errorHandler?.(
+          new Error(`Matrix E2EE is unhealthy: ${problem.kind} — ${problem.detail}`),
+        );
+      } else if (!problem) {
+        this.reportedCryptoProblem = undefined;
+      }
     } catch (err) {
       logVerification(`crypto health check failed: ${(err as Error).message}`);
     }

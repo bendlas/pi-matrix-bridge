@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Debug logging no longer hides key-upload failures. The tracing logger only kept
+  lines matching `verif|sas`, so a rejected `POST /keys/upload` left no trace:
+  the device ended up with one-time keys but **no device keys**, which Element
+  reports as "This device doesn't support encryption and thus can't be verified".
+  HTTP traffic for `keys/upload|query|claim` and any non-2xx response is now logged
+  at its level, and an unhealthy crypto check raises a pi notification once per
+  distinct problem instead of only writing a log line.
+- The first crypto health check runs 10s after connect instead of immediately, so
+  the SDK's initial key upload is not raced by the probe.
 - The crypto snapshot records the device id and the Ed25519 identity it belongs
   to, and `restoreCryptoStore` refuses a snapshot that does not match what the
   server currently publishes for that device (logged, then starts empty). Same
