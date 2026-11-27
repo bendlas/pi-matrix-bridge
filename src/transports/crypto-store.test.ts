@@ -42,6 +42,63 @@ describe('snapshot device binding', () => {
     fs.rmSync(file, { force: true });
   });
 
+  it('refuses a snapshot whose identity the server no longer holds (deleted + re-created device)', async () => {
+    const file = path.join(os.tmpdir(), `crypto-snap-${process.pid}-${Math.random()}.json`);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        createdAt: new Date().toISOString(),
+        deviceId: 'CONTOXFROGBOT',
+        ed25519: 'OLDIDENTITYOLDIDENTITYOLDIDENTITYOLDIDENTITY',
+        databases: [],
+      })
+    );
+    const skips: string[] = [];
+    const restored = await restoreCryptoStore(file, {
+      deviceId: 'CONTOXFROGBOT', // same device id, new device
+      ed25519: undefined,
+      onSkip: (reason) => skips.push(reason),
+    });
+    expect(restored).toBe(false);
+    expect(skips[0]).toContain('OLDIDENTITYOLDIDENTITY');
+    fs.rmSync(file, { force: true });
+  });
+
+  it('refuses a snapshot written under the same device id but a different identity', async () => {
+    const file = path.join(os.tmpdir(), `crypto-snap-${process.pid}-${Math.random()}.json`);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        createdAt: new Date().toISOString(),
+        deviceId: 'CONTOXFROGBOT',
+        ed25519: 'OLDIDENTITY',
+        databases: [],
+      })
+    );
+    expect(
+      await restoreCryptoStore(file, { deviceId: 'CONTOXFROGBOT', ed25519: 'NEWIDENTITY' })
+    ).toBe(false);
+    fs.rmSync(file, { force: true });
+  });
+
+  it('restores when the snapshot identity matches the server', async () => {
+    const file = path.join(os.tmpdir(), `crypto-snap-${process.pid}-${Math.random()}.json`);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        createdAt: new Date().toISOString(),
+        deviceId: 'CONTOXFROGBOT',
+        ed25519: 'SAME',
+        databases: [],
+      })
+    );
+    expect(await restoreCryptoStore(file, { deviceId: 'CONTOXFROGBOT', ed25519: 'SAME' })).toBe(true);
+    fs.rmSync(file, { force: true });
+  });
+
   it('still restores a legacy snapshot that carries no device id', async () => {
     const file = path.join(os.tmpdir(), `crypto-snap-${process.pid}-${Math.random()}.json`);
     fs.writeFileSync(file, JSON.stringify({ version: 1, createdAt: new Date().toISOString(), databases: [] }));

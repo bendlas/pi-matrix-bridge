@@ -238,16 +238,35 @@ server until claimed, and every upload of the new identity collides.
 
 ### Rebuilding the device
 
-`scripts/rebuild-device.sh [new-device-id] [old-device-id]` (defaults:
-`CONTOXFROGBOT-2`, `CONTOXFROGBOT`) logs in with the account password, writes the
-fresh token straight into the 0600 config without printing it, deletes the old
-device (revoking the retired token), moves the old crypto store aside as
-`*.broken-<timestamp>`, and pulls nothing else. Reload pi afterwards, then
-`/verify auto on` and verify the new session from Element.
+Order matters. **Delete the device before reusing its id.** One-time-key ids are
+a counter starting at 0, and Synapse deletes a device's keys together with the
+device; if the old device survives (or its keys do), every upload of the new
+account collides with them — `400 One time key … already exists` — and peers keep
+encrypting to a key nobody can use.
 
-One-time-key ids come from a counter starting at 0, so **a device id must never
-be reused with a fresh crypto store**: the retired identity's keys stay on the
-server until claimed and every upload of the new account collides with them.
+1. **Delete** device `CONTOXFROGBOT` (MAS, or as `@frogbot` in Element:
+   Settings → Sessions → that session → sign out). Its device keys and one-time
+   keys go with it, and its access token dies.
+2. **Mint** a fresh access token for a device whose id is exactly
+   `CONTOXFROGBOT` (MAS compatibility token). Any other id works too, as long as
+   you pass `--device <id>`.
+3. Run `scripts/rebuild-device.sh [--device ID] [--drain] [--keep-store]`. It
+   reads the token from a hidden prompt (or `MATRIX_ACCESS_TOKEN`), refuses a
+   token whose device id differs, refuses to continue if the server still holds
+   one-time keys for that device (`--drain` claims them instead), writes the
+   token into the 0600 config, and moves the dead crypto store aside as
+   `*.broken-<timestamp>`. The token is never printed and never lands on a
+   command line.
+4. **Reload pi.** Expect in `~/.pi/matrix-bridge-verify.log`:
+   `connect: crypto store starting empty`, `crypto health ok (one-time keys on
+   server: N)`, and `disconnect: matrix client stopped` for any superseded client.
+5. **Re-verify** the device from Element (emoji comparison), then send a message
+   and confirm the bridge answers with no `decryption failed` in the log.
+
+A snapshot is restored only if its recorded device id *and* Ed25519 identity match
+what the server currently publishes for that device: a deleted-and-recreated
+device comes back with no keys, so a pickle left over from the previous
+incarnation is refused (and logged) instead of resurrecting a dead identity.
 
 ## Security
 

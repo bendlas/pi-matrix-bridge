@@ -260,8 +260,14 @@ export class MatrixProvider implements ITransportProvider {
       if (encryptionEnabled) {
         // Restore the crypto store *before* the Rust machine opens it, otherwise
         // it generates new device keys (which un-verifies the device).
+        // Which identity does the server hold for this device id right now? A
+        // deleted-then-recreated device comes back with no keys, and its old
+        // pickle must not be restored. Normally this matches the pickle, so the
+        // store — and the device's verification — survives restarts.
+        const serverKeys = await this.queryServerDeviceKeys(userId, deviceId ?? "");
         const restored = await restoreCryptoStore(CRYPTO_SNAPSHOT_PATH, {
           deviceId,
+          ed25519: serverKeys?.ed25519,
           onSkip: (reason) => logVerification(`connect: ${reason}`),
         });
         logVerification(
@@ -275,7 +281,7 @@ export class MatrixProvider implements ITransportProvider {
           CRYPTO_SNAPSHOT_PATH,
           CRYPTO_SNAPSHOT_DEBOUNCE_MS,
           (err) => this.errorHandler?.(new Error(`Crypto store snapshot failed: ${err.message}`)),
-          deviceId,
+          { deviceId, ed25519: serverKeys?.ed25519 },
         );
         // Capture the freshly-created account keys right away.
         this.cryptoStore.schedule();
@@ -360,6 +366,45 @@ export class MatrixProvider implements ITransportProvider {
   }
 
   /**
+   * Device keys the server currently publishes for `deviceId`.
+   *
+   * Returns undefined when the device has none yet (freshly minted device) or the
+   * query fails — callers treat that as "no identity on record".
+   */
+  private async queryServerDeviceKeys(
+    userId: string,
+    deviceId: string,
+  ): Promise<{ ed25519?: string; curve25519?: string } | undefined> {
+    const { homeserverUrl, accessToken } = this.config;
+    try {
+      const response = await fetch(`${homeserverUrl}/_matrix/client/v3/keys/query`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ device_keys: { [userId]: [] } }),
+      });
+      if (!response.ok) {
+        logVerification(`keys/query failed: HTTP ${response.status}`);
+        return undefined;
+      }
+      const body = (await response.json()) as {
+        device_keys?: Record<string, Record<string, { keys?: Record<string, string> }>>;
+      };
+      const keys = body.device_keys?.[userId]?.[deviceId]?.keys;
+      if (!keys) return undefined;
+      return {
+        ed25519: keys[`ed25519:${deviceId}`],
+        curve25519: keys[`curve25519:${deviceId}`],
+      };
+    } catch (err) {
+      logVerification(`keys/query failed: ${(err as Error).message}`);
+      return undefined;
+    }
+  }
+
+  /**
    * Compare the local crypto identity and one-time-key state with the server.
    *
    * Both halves matter: mismatched identity keys mean peers encrypt to keys we
@@ -399,18 +444,7 @@ export class MatrixProvider implements ITransportProvider {
         "/_matrix/client/v3/keys/upload",
         {}
       );
-      const query = await post<{
-        device_keys?: Record<string, Record<string, { keys?: Record<string, string> }>>;
-      }>("/_matrix/client/v3/keys/query", { device_keys: { [this.botUserId ?? ""]: [] } });
-
-      const deviceId = this.deviceId ?? "";
-      const serverEntry = query?.device_keys?.[this.botUserId ?? ""]?.[deviceId];
-      const server: OwnDeviceKeys | undefined = serverEntry?.keys
-        ? {
-            ed25519: serverEntry.keys[`ed25519:${deviceId}`],
-            curve25519: serverEntry.keys[`curve25519:${deviceId}`],
-          }
-        : undefined;
+      const server = await this.queryServerDeviceKeys(this.botUserId ?? "", this.deviceId ?? "");
 
       const count = upload?.one_time_key_counts?.signed_curve25519 ?? 0;
       const problem = assessCryptoHealth({ local, server, oneTimeKeyCount: count });

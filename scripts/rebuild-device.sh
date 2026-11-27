@@ -1,74 +1,137 @@
 #!/usr/bin/env bash
-# Rebuild the Matrix bridge device from scratch.
+# Local half of a Matrix bridge device rebuild.
 #
-# Why: one-time-key ids come from a counter starting at 0. Reusing a device id
-# with a fresh crypto store therefore collides with the retired identity's keys
-# forever ("400 One time key … already exists"), and peers encrypt to keys the
-# new account cannot use. A new device id gives a clean key-id space.
+# The device itself is deleted and re-minted by you (MAS / Element), because that
+# is where authentication lives. This script then:
+#   1. takes the access token without echoing it,
+#   2. refuses a token whose device id is not the one we expect,
+#   3. checks the server holds no one-time keys for that device — the whole point
+#      of deleting it first, since one-time-key ids are a counter from 0 and one
+#      leftover key makes every upload fail with "already exists" forever,
+#   4. writes the token into the 0600 config and enables autoConnect,
+#   5. moves the dead crypto store aside (its keys belonged to the deleted device).
 #
-# The access token is never printed: it goes straight from the login response
-# into the 0600 config file, and the old token is revoked by deleting its device.
+# Usage:
+#   scripts/rebuild-device.sh [--device CONTOXFROGBOT] [--drain] [--keep-store]
 #
-# Usage: scripts/rebuild-device.sh [new-device-id] [old-device-id]
+#   --device ID    device id the new token must belong to (default CONTOXFROGBOT)
+#   --drain        claim leftover one-time keys instead of refusing to continue
+#   --keep-store   do not move the old crypto store aside
+#
+# The token may also be supplied as MATRIX_ACCESS_TOKEN (no prompt).
 set -euo pipefail
 
 CONFIG="${HOME}/.pi/matrix-bridge.json"
 SNAP="${HOME}/.pi/matrix-bridge-crypto.json"
 STORE="${HOME}/.pi/matrix-bridge-crypto"
 LOCK="${HOME}/.pi/matrix-bridge.lock"
+REPORT=$(mktemp "${TMPDIR:-/tmp}/matrix-bridge-rebuild.XXXXXX.json")
+trap 'rm -f "$REPORT"' EXIT
 
-NEW_DEVICE="${1:-CONTOXFROGBOT-2}"
-OLD_DEVICE="${2:-CONTOXFROGBOT}"
-FROM_FILE="/tmp/matrix-bridge-login.$$.json"
-trap 'rm -f "$FROM_FILE"' EXIT
+DEVICE="CONTOXFROGBOT"
+DRAIN=0
+KEEP_STORE=0
 
-die() { printf '✖ %s\n' "$*" >&2; exit 1; }
+die()  { printf '\n✖ %s\n' "$*" >&2; exit 1; }
 step() { printf '\n▸ %s\n' "$*"; }
+ok()   { printf '  ✔ %s\n' "$*"; }
 
-[[ -f "$CONFIG" ]] || die "no config at $CONFIG"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --device) DEVICE="${2:?--device needs a value}"; shift 2 ;;
+    --drain) DRAIN=1; shift ;;
+    --keep-store) KEEP_STORE=1; shift ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
 
+[[ -f "$CONFIG" ]] || die "no config at $CONFIG — create it with {\"matrix\":{\"homeserverUrl\":\"…\"}} first"
 HS=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["matrix"]["homeserverUrl"].rstrip("/"))' "$CONFIG")
-OLD_TOKEN=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["matrix"]["accessToken"])' "$CONFIG")
 
-step "homeserver $HS"
-WHO=$(curl -fsS -H "Authorization: Bearer ${OLD_TOKEN}" "$HS/_matrix/client/v3/account/whoami") \
-  || die "current token is not usable; log in manually, set matrix.accessToken in $CONFIG, then rerun"
-USER_ID=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["user_id"])' <<<"$WHO")
-printf '  account %s\n' "$USER_ID"
+step "homeserver: $HS"
+step "expected device: $DEVICE"
 
-step "new device $NEW_DEVICE (old: $OLD_DEVICE)"
-printf '  Matrix password for %s: ' "$USER_ID"
-IFS= read -r -s PW
-printf '\n'
-[[ -n "$PW" ]] || die "empty password"
+if [[ -n "${MATRIX_ACCESS_TOKEN:-}" ]]; then
+  TOKEN="$MATRIX_ACCESS_TOKEN"
+  ok "token taken from MATRIX_ACCESS_TOKEN"
+else
+  printf '  Paste the new access token (input hidden): '
+  IFS= read -r -s TOKEN
+  printf '\n'
+fi
+[[ -n "$TOKEN" ]] || die "no token supplied"
 
-# Login creates the device and puts the token only into this file (mode 600).
-umask 077
-MPW="$PW" MUSR="$USER_ID" MDEV="$NEW_DEVICE" MHS="$HS" python3 - "$FROM_FILE" <<'PY'
-import json, os, sys, urllib.request
+# The token travels in the environment only, so it never appears in a command
+# line (visible to ps) nor in any output this script prints.
+export MTOKEN="$TOKEN" MHS="$HS" MDEVICE="$DEVICE" MREPORT="$REPORT" MDRAIN="$DRAIN"
 
-body = json.dumps({
-    "type": "m.login.password",
-    "identifier": {"type": "m.id.user", "user": os.environ["MUSR"].split(":")[0].lstrip("@")},
-    "password": os.environ["MPW"],
-    "device_id": os.environ["MDEV"],
-    "initial_device_display_name": "pi matrix bridge",
-}).encode()
-req = urllib.request.Request(os.environ["MHS"] + "/_matrix/client/v3/login", data=body,
-                             headers={"Content-Type": "application/json"})
-with urllib.request.urlopen(req) as resp:
-    data = json.load(resp)
-with open(sys.argv[1], "w") as fh:
-    os.fchmod(fh.fileno(), 0o600)
-    json.dump(data, fh)
+step "checking token and server-side key state"
+python3 - <<'PY'
+import json, os, sys, time, urllib.error, urllib.request
+
+HS, TOK, DEV = os.environ["MHS"], os.environ["MTOKEN"], os.environ["MDEVICE"]
+DRAIN = os.environ["MDRAIN"] == "1"
+
+def call(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        HS + path, data=data, method="POST" if body is not None else "GET",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + TOK})
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as err:
+        try:
+            return json.load(err)
+        except Exception:
+            return {"errcode": "HTTP%d" % err.code, "error": str(err)}
+
+who = call("/_matrix/client/v3/account/whoami")
+if who.get("errcode"):
+    sys.exit("✖ token rejected: %s %s\n  (a deleted device's token dies with it; mint a fresh one)"
+             % (who.get("errcode"), who.get("error")))
+user_id, got = who["user_id"], who.get("device_id")
+print("  account: %s" % user_id)
+print("  device : %s" % got)
+if got != DEV:
+    sys.exit("✖ token belongs to device %r, expected %r\n"
+             "  mint a token for %r, or rerun with --device %r" % (got, DEV, DEV, got))
+
+def key_count():
+    counts = call("/_matrix/client/v3/keys/upload", {}).get("one_time_key_counts", {})
+    return counts.get("signed_curve25519", 0)
+
+stale = key_count()
+print("  one-time keys on server for this device: %d" % stale)
+
+if stale and not DRAIN:
+    sys.exit("✖ this device id still owns %d one-time key(s).\n"
+             "  Either the old device was not deleted (its keys live on), or the\n"
+             "  deletion happened but keys were re-uploaded since. Reusing the id now\n"
+             "  reproduces the 'already exists' loop. Delete the device so the keys go\n"
+             "  with it, or rerun with --drain to claim them as this account." % stale)
+
+claimed = 0
+while stale and claimed < 200:
+    call("/_matrix/client/v3/keys/claim",
+         {"one_time_keys": {user_id: {DEV: "signed_curve25519"}}})
+    claimed += 1
+    time.sleep(0.15)
+    stale = key_count()
+
+if claimed:
+    print("  claimed %d key(s); server now reports %d" % (claimed, stale))
+if stale:
+    sys.exit("✖ still %d key(s) after %d claims — refusing to continue" % (stale, claimed))
+
+json.dump({"user_id": user_id, "device_id": got, "stale": stale, "claimed": claimed},
+          open(os.environ["MREPORT"], "w"))
 PY
-NEW_TOKEN=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["access_token"])' "$FROM_FILE")
-GOT_DEVICE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["device_id"])' "$FROM_FILE")
-[[ "$GOT_DEVICE" == "$NEW_DEVICE" ]] || die "server assigned device '$GOT_DEVICE', wanted '$NEW_DEVICE'"
-printf '  logged in as device %s\n' "$GOT_DEVICE"
+ok "token verified for device $DEVICE, no stale one-time keys"
 
-step "writing $CONFIG"
-MTOK="$NEW_TOKEN" python3 - "$CONFIG" <<'PY'
+step "writing $CONFIG (mode 0600, autoConnect on)"
+MTOK="$TOKEN" python3 - "$CONFIG" <<'PY'
 import json, os, sys, tempfile
 
 path = sys.argv[1]
@@ -83,54 +146,32 @@ with os.fdopen(fd, "w") as fh:
 os.replace(tmp, path)
 PY
 chmod 600 "$CONFIG"
-printf '  token stored (0600), autoConnect on\n'
+ok "token stored, autoConnect on"
 
-step "deleting old device $OLD_DEVICE (this revokes the leaked token)"
-MTOK="$NEW_TOKEN" MPW="$PW" MDEV="$OLD_DEVICE" MHS="$HS" MUSR="$USER_ID" python3 - <<'PY'
-import json, os, sys, urllib.error, urllib.request
+if [[ $KEEP_STORE -eq 1 ]]; then
+  step "keeping the old crypto store (--keep-store)"
+else
+  step "retiring the dead crypto store (its keys belonged to the deleted device)"
+  STAMP=$(date +%Y%m%d-%H%M%S)
+  for p in "$SNAP" "$STORE" "$LOCK"; do
+    [[ -e "$p" ]] || continue
+    mv "$p" "$p.broken-$STAMP"
+    ok "$p -> $p.broken-$STAMP"
+  done
+fi
 
-HS, TOK, DEV, PW = os.environ["MHS"], os.environ["MTOK"], os.environ["MDEV"], os.environ["MPW"]
-LOCALPART = os.environ["MUSR"].split(":")[0].lstrip("@")
-URL = HS + "/_matrix/client/v3/delete_devices"
+step "summary"
+python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print("  account %s, device %s, stale keys %d (claimed %d)" % (d["user_id"], d["device_id"], d["stale"], d["claimed"]))' "$REPORT"
 
-def post(payload):
-    req = urllib.request.Request(URL, data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json",
-                                          "Authorization": "Bearer " + TOK})
-    try:
-        with urllib.request.urlopen(req) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as err:
-        return json.load(err)
+cat <<'MSG'
 
-result = post({"devices": [DEV]})
-session = result.get("session")
-if session is None:
-    print("  deleted")
-else:
-    result = post({"devices": [DEV], "auth": {
-        "type": "m.login.password",
-        "identifier": {"type": "m.id.user", "user": LOCALPART},
-        "password": PW,
-        "session": session,
-    }})
-    if result.get("errcode"):
-        sys.exit("✖ delete failed: %s %s" % (result.get("errcode"), result.get("error")))
-    print("  deleted")
-PY
-
-step "retiring the old crypto store (identities' keys are unusable)"
-STAMP=$(date +%Y%m%d-%H%M%S)
-for p in "$SNAP" "$STORE" "$LOCK"; do
-  [[ -e "$p" ]] || continue
-  mv "$p" "$p.broken-$STAMP"
-  printf '  %s -> %s.broken-%s\n' "$p" "$p" "$STAMP"
-done
-
-step "new token's device"
-curl -fsS -H "Authorization: Bearer ${NEW_TOKEN}" "$HS/_matrix/client/v3/account/whoami" \
-  | python3 -c 'import json,sys;d=json.load(sys.stdin);print("  %s device=%s" % (d["user_id"], d.get("device_id")))'
-
-printf '\n✔ device rebuilt. Now reload pi (browser /reload, or /matrix-bridge connect in the TUI).\n'
-printf '  Then verify the new session from Element: send /verify auto on in the chat, then verify\n'
-printf '  the "pi matrix bridge" session with the emoji comparison.\n'
+✔ Local half done. Next:
+  1. reload pi (browser /reload)
+  2. expect in ~/.pi/matrix-bridge-verify.log:
+       connect: crypto store starting empty
+       connect: client created … device=CONTOXFROGBOT
+       crypto health ok (one-time keys on server: N)     ← N climbs to ~50
+       disconnect: matrix client stopped                 ← only for a superseded client
+  3. re-verify the device from Element (emoji comparison), then send a message
+     and confirm the bridge answers with no "decryption failed" in the log.
+MSG

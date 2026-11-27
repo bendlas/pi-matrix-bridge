@@ -81,6 +81,13 @@ interface CryptoStoreSnapshot {
    * rebuilt device would happily restore a retired identity's keys.
    */
   deviceId?: string;
+  /**
+   * Ed25519 identity (base64) of the account inside the pickle. The server also
+   * knows an identity for the device id; if the two differ the pickle belongs to
+   * a device that was deleted and re-created, and restoring it would resurrect a
+   * dead identity (whose one-time keys the server no longer has).
+   */
+  ed25519?: string;
   databases: SerializedDatabase[];
 }
 
@@ -186,7 +193,9 @@ function isOurs(name: string): boolean {
 /* snapshot / restore                                                         */
 /* -------------------------------------------------------------------------- */
 
-export async function captureCryptoStore(deviceId?: string): Promise<CryptoStoreSnapshot> {
+export async function captureCryptoStore(
+  identity: { deviceId?: string; ed25519?: string } = {},
+): Promise<CryptoStoreSnapshot> {
   const infos = await indexedDB.databases();
   const databases: SerializedDatabase[] = [];
 
@@ -234,7 +243,8 @@ export async function captureCryptoStore(deviceId?: string): Promise<CryptoStore
   return {
     version: SNAPSHOT_VERSION,
     createdAt: new Date().toISOString(),
-    ...(deviceId ? { deviceId } : {}),
+    ...(identity.deviceId ? { deviceId: identity.deviceId } : {}),
+    ...(identity.ed25519 ? { ed25519: identity.ed25519 } : {}),
     databases,
   };
 }
@@ -249,7 +259,12 @@ export async function captureCryptoStore(deviceId?: string): Promise<CryptoStore
  */
 export async function restoreCryptoStore(
   snapshotPath: string,
-  options: { deviceId?: string; onSkip?: (reason: string) => void } = {},
+  options: {
+    deviceId?: string;
+    /** Identity the server currently holds for this device. */
+    ed25519?: string;
+    onSkip?: (reason: string) => void;
+  } = {},
 ): Promise<boolean> {
   if (!fs.existsSync(snapshotPath)) return false;
   const raw = fs.readFileSync(snapshotPath, "utf8");
@@ -270,6 +285,17 @@ export async function restoreCryptoStore(
     // make every upload collide with that device's one-time keys.
     options.onSkip?.(
       `crypto snapshot ${snapshotPath} belongs to device ${snapshot.deviceId}, not ${expected} — starting with a fresh store`,
+    );
+    return false;
+  }
+  if (snapshot.ed25519 && snapshot.ed25519 !== options.ed25519) {
+    // Either the device was deleted and re-created (same id, new identity), or the
+    // server never received our keys. Both mean this pickle cannot be used: its
+    // one-time keys are not on the server, and uploading them again either
+    // collides or resurrects a retired identity.
+    options.onSkip?.(
+      `crypto snapshot identity ${snapshot.ed25519} is not the server's identity ` +
+        `${options.ed25519 ?? "none"} for device ${expected ?? "unknown"} — starting with a fresh store`,
     );
     return false;
   }
@@ -356,7 +382,7 @@ export class CryptoStoreSnapshotter {
     private readonly snapshotPath: string,
     private readonly delayMs = 5000,
     private readonly onError?: (err: Error) => void,
-    private readonly deviceId?: string,
+    private readonly identity: { deviceId?: string; ed25519?: string } = {},
   ) {}
 
   /** Mark the store dirty; capture after the debounce window. */
@@ -377,7 +403,7 @@ export class CryptoStoreSnapshotter {
     this.running = true;
     this.dirty = false;
     try {
-      const snapshot = await captureCryptoStore(this.deviceId);
+      const snapshot = await captureCryptoStore(this.identity);
       writeCryptoStore(this.snapshotPath, snapshot);
       this.lastError = undefined;
     } catch (err) {

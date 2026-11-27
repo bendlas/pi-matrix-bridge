@@ -8,10 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- The crypto snapshot records the device id it belongs to, and `restoreCryptoStore`
-  refuses a snapshot written by a different device (logged, then starts empty).
-  A pickle is only valid for the device id it was uploaded under, so a rebuilt
-  device must never inherit a retired identity's account.
+- The crypto snapshot records the device id and the Ed25519 identity it belongs
+  to, and `restoreCryptoStore` refuses a snapshot that does not match what the
+  server currently publishes for that device (logged, then starts empty). Same
+  device id can be re-created (delete + mint), so the id alone is not enough: a
+  restored dead identity would re-upload one-time keys the server never had and
+  cannot serve. `scripts/rebuild-device.sh` performs the local half of a rebuild:
+  token from a hidden prompt, device id and leftover one-time keys verified,
+  config written 0600, dead store moved aside.
 - Only one Matrix client per process, enforced. After `/reload` the extension
   module is new but the process, the PID and the global instance id are not, so
   the lock's in-process layer (`owner !== instanceId`) let the fresh instance
