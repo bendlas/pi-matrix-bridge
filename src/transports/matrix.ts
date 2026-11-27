@@ -19,7 +19,12 @@ import {
   formatCryptoHealth,
   type OwnDeviceKeys,
 } from "../crypto-health.js";
-import { CRYPTO_DB_PREFIX, CryptoStoreSnapshotter, restoreCryptoStore } from "./crypto-store.js";
+import {
+  CRYPTO_DB_PREFIX,
+  CryptoStoreSnapshotter,
+  deleteCryptoDatabases,
+  restoreCryptoStore,
+} from "./crypto-store.js";
 import { claimTransportSlot, releaseTransportSlot } from "../singleton.js";
 import type { ITransportProvider } from "./interface.js";
 import {
@@ -280,9 +285,17 @@ export class MatrixProvider implements ITransportProvider {
           ed25519: serverKeys?.ed25519,
           onSkip: (reason) => logVerification(`connect: ${reason}`),
         });
-        logVerification(
-          restored ? "connect: crypto store restored" : "connect: crypto store starting empty",
-        );
+        if (restored) {
+          logVerification("connect: crypto store restored");
+        } else {
+          // The in-memory IndexedDB outlives a module reload, so "no snapshot"
+          // does not mean "no store": drop the previous incarnation's account,
+          // otherwise this client silently keeps a dead identity.
+          const dropped = await deleteCryptoDatabases();
+          logVerification(
+            `connect: crypto store starting empty${dropped.length ? ` (dropped in-process: ${dropped.join(", ")})` : ""}`,
+          );
+        }
         await client.initRustCrypto({
           useIndexedDB: true,
           cryptoDatabasePrefix: CRYPTO_DB_PREFIX,

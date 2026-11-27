@@ -2,7 +2,30 @@ import { describe, expect, it } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { CRYPTO_DB_PREFIX, restoreCryptoStore } from "./crypto-store.js";
+import { CRYPTO_DB_PREFIX, deleteCryptoDatabases, restoreCryptoStore } from "./crypto-store.js";
+
+describe('deleteCryptoDatabases', () => {
+  it('removes our databases and leaves foreign ones alone', async () => {
+    const ours = `${CRYPTO_DB_PREFIX}::matrix-sdk-crypto`;
+    const foreign = 'someone-else';
+    for (const name of [ours, foreign]) {
+      await new Promise<void>((resolve, reject) => {
+        const req = indexedDB.open(name, 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('core');
+        req.onsuccess = () => {
+          req.result.close();
+          resolve();
+        };
+        req.onerror = () => reject(req.error);
+      });
+    }
+    const dropped = await deleteCryptoDatabases();
+    expect(dropped).toContain(ours);
+    const remaining = (await indexedDB.databases()).map((d) => d.name);
+    expect(remaining).toContain(foreign);
+    expect(remaining).not.toContain(ours);
+  });
+});
 
 describe('snapshot device binding', () => {
   it('refuses a snapshot written by another device instead of restoring it', async () => {

@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A refused crypto snapshot now also deletes the in-process IndexedDB databases.
+  fake-indexeddb lives in memory and survives a module reload, so moving the
+  snapshot file aside was not enough: the next client reopened the previous
+  account and the "rebuild" quietly kept the dead identity.
+- `scripts/upload-device-keys.mjs` re-advertises the device keys the crypto
+  machine already holds. The machine uploads them once, when it creates its
+  account; if the server loses them (device deleted and re-minted, rejected
+  upload, admin cleanup) it keeps replenishing one-time keys but never re-uploads
+  device keys, which Element reports as "This device doesn't support encryption
+  and thus can't be verified".
 - Debug logging no longer hides key-upload failures. The tracing logger only kept
   lines matching `verif|sas`, so a rejected `POST /keys/upload` left no trace:
   the device ended up with one-time keys but **no device keys**, which Element

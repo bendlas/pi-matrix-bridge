@@ -263,6 +263,13 @@ encrypting to a key nobody can use.
 5. **Re-verify** the device from Element (emoji comparison), then send a message
    and confirm the bridge answers with no `decryption failed` in the log.
 
+If a device has one-time keys but no device keys on the server, Element reports
+`This device doesn't support encryption and thus can't be verified`. That is the
+Rust machine refusing to re-upload device keys it already advertised once; run
+`node scripts/upload-device-keys.mjs` to sign and re-advertise the identity from
+the crypto snapshot (`--dry-run` first if you want to see what it would upload —
+it only ever sends public keys and one signature).
+
 A snapshot is restored only if its recorded device id *and* Ed25519 identity match
 what the server currently publishes for that device: a deleted-and-recreated
 device comes back with no keys, so a pickle left over from the previous

@@ -185,6 +185,30 @@ function openDatabase(name: string, version?: number): Promise<IDBDatabase> {
 }
 
 /** True if this database belongs to the bridge (name starts with our prefix). */
+/**
+ * Delete our crypto databases from the in-process IndexedDB.
+ *
+ * fake-indexeddb lives in memory, so it survives a reload of the extension even
+ * when the snapshot file was moved away: a "fresh" client would silently reopen
+ * the previous account. Call this whenever a restore is refused, otherwise the
+ * rebuild claims to start empty and reuses the dead identity.
+ */
+export async function deleteCryptoDatabases(): Promise<string[]> {
+  const removed: string[] = [];
+  for (const info of await indexedDB.databases()) {
+    const name = info.name;
+    if (!name || !isOurs(name)) continue;
+    await new Promise<void>((resolve) => {
+      const request = indexedDB.deleteDatabase(name);
+      request.onsuccess = () => resolve();
+      request.onerror = () => resolve();
+      request.onblocked = () => resolve();
+    });
+    removed.push(name);
+  }
+  return removed;
+}
+
 function isOurs(name: string): boolean {
   return name.startsWith(CRYPTO_DB_PREFIX);
 }
