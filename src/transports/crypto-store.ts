@@ -75,6 +75,12 @@ interface SerializedDatabase {
 interface CryptoStoreSnapshot {
   version: number;
   createdAt: string;
+  /**
+   * Device the store belongs to. A pickle is only valid for the device id it was
+   * uploaded under, but the file itself carries no device id, so without this a
+   * rebuilt device would happily restore a retired identity's keys.
+   */
+  deviceId?: string;
   databases: SerializedDatabase[];
 }
 
@@ -180,7 +186,7 @@ function isOurs(name: string): boolean {
 /* snapshot / restore                                                         */
 /* -------------------------------------------------------------------------- */
 
-export async function captureCryptoStore(): Promise<CryptoStoreSnapshot> {
+export async function captureCryptoStore(deviceId?: string): Promise<CryptoStoreSnapshot> {
   const infos = await indexedDB.databases();
   const databases: SerializedDatabase[] = [];
 
@@ -228,6 +234,7 @@ export async function captureCryptoStore(): Promise<CryptoStoreSnapshot> {
   return {
     version: SNAPSHOT_VERSION,
     createdAt: new Date().toISOString(),
+    ...(deviceId ? { deviceId } : {}),
     databases,
   };
 }
@@ -240,7 +247,10 @@ export async function captureCryptoStore(): Promise<CryptoStoreSnapshot> {
  * unreadable — silently starting with an empty store would rotate the device
  * identity keys, which is worse than failing loudly.
  */
-export async function restoreCryptoStore(snapshotPath: string): Promise<boolean> {
+export async function restoreCryptoStore(
+  snapshotPath: string,
+  options: { deviceId?: string; onSkip?: (reason: string) => void } = {},
+): Promise<boolean> {
   if (!fs.existsSync(snapshotPath)) return false;
   const raw = fs.readFileSync(snapshotPath, "utf8");
 
@@ -252,6 +262,16 @@ export async function restoreCryptoStore(snapshotPath: string): Promise<boolean>
       `Crypto store snapshot ${snapshotPath} is not valid JSON (${(err as Error).message}). ` +
         "Delete the file to start with a fresh device (the bridge device will need re-verifying).",
     );
+  }
+  const expected = options.deviceId;
+  if (snapshot.deviceId && expected && snapshot.deviceId !== expected) {
+    // Refuse, loudly but not fatally: the correct behaviour after a device
+    // rebuild is to start clean, and restoring another device's account would
+    // make every upload collide with that device's one-time keys.
+    options.onSkip?.(
+      `crypto snapshot ${snapshotPath} belongs to device ${snapshot.deviceId}, not ${expected} — starting with a fresh store`,
+    );
+    return false;
   }
   if (snapshot.version !== SNAPSHOT_VERSION) {
     throw new Error(
@@ -336,6 +356,7 @@ export class CryptoStoreSnapshotter {
     private readonly snapshotPath: string,
     private readonly delayMs = 5000,
     private readonly onError?: (err: Error) => void,
+    private readonly deviceId?: string,
   ) {}
 
   /** Mark the store dirty; capture after the debounce window. */
@@ -356,7 +377,7 @@ export class CryptoStoreSnapshotter {
     this.running = true;
     this.dirty = false;
     try {
-      const snapshot = await captureCryptoStore();
+      const snapshot = await captureCryptoStore(this.deviceId);
       writeCryptoStore(this.snapshotPath, snapshot);
       this.lastError = undefined;
     } catch (err) {

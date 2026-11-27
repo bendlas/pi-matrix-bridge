@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The crypto snapshot records the device id it belongs to, and `restoreCryptoStore`
+  refuses a snapshot written by a different device (logged, then starts empty).
+  A pickle is only valid for the device id it was uploaded under, so a rebuilt
+  device must never inherit a retired identity's account.
 - Only one Matrix client per process, enforced. After `/reload` the extension
   module is new but the process, the PID and the global instance id are not, so
   the lock's in-process layer (`owner !== instanceId`) let the fresh instance

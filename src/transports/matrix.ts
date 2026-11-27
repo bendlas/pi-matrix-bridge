@@ -260,8 +260,13 @@ export class MatrixProvider implements ITransportProvider {
       if (encryptionEnabled) {
         // Restore the crypto store *before* the Rust machine opens it, otherwise
         // it generates new device keys (which un-verifies the device).
-        await restoreCryptoStore(CRYPTO_SNAPSHOT_PATH);
-        logVerification("connect: crypto store restored");
+        const restored = await restoreCryptoStore(CRYPTO_SNAPSHOT_PATH, {
+          deviceId,
+          onSkip: (reason) => logVerification(`connect: ${reason}`),
+        });
+        logVerification(
+          restored ? "connect: crypto store restored" : "connect: crypto store starting empty",
+        );
         await client.initRustCrypto({
           useIndexedDB: true,
           cryptoDatabasePrefix: CRYPTO_DB_PREFIX,
@@ -270,6 +275,7 @@ export class MatrixProvider implements ITransportProvider {
           CRYPTO_SNAPSHOT_PATH,
           CRYPTO_SNAPSHOT_DEBOUNCE_MS,
           (err) => this.errorHandler?.(new Error(`Crypto store snapshot failed: ${err.message}`)),
+          deviceId,
         );
         // Capture the freshly-created account keys right away.
         this.cryptoStore.schedule();

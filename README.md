@@ -236,6 +236,19 @@ all). One-time-key IDs are generated from a counter starting at 0, so **never
 reuse a device id with a new crypto store**: the old identity's keys stay on the
 server until claimed, and every upload of the new identity collides.
 
+### Rebuilding the device
+
+`scripts/rebuild-device.sh [new-device-id] [old-device-id]` (defaults:
+`CONTOXFROGBOT-2`, `CONTOXFROGBOT`) logs in with the account password, writes the
+fresh token straight into the 0600 config without printing it, deletes the old
+device (revoking the retired token), moves the old crypto store aside as
+`*.broken-<timestamp>`, and pulls nothing else. Reload pi afterwards, then
+`/verify auto on` and verify the new session from Element.
+
+One-time-key ids come from a counter starting at 0, so **a device id must never
+be reused with a fresh crypto store**: the retired identity's keys stay on the
+server until claimed and every upload of the new account collides with them.
+
 ## Security
 
 - Config file: `~/.pi/matrix-bridge.json` (chmod 600 - owner read/write only)
