@@ -50,6 +50,11 @@ if (!pickle?.signing_key?.Normal || !pickle?.diffie_hellman_key) {
   fail("snapshot account does not look like a vodozemac pickle (signing_key / diffie_hellman_key)");
 }
 
+// Matrix keys are base64 *without* padding. Sending the padded form looks
+// identical to a human and to a decoder, but breaks every string comparison
+// (Element included), so the device appears to have a different key.
+const unpadded = (buffer) => Buffer.from(buffer).toString("base64").replace(/=+$/, "");
+
 const user = account.user_id;
 const device = account.device_id;
 
@@ -59,21 +64,17 @@ const ed25519 = crypto.createPrivateKey({
   format: "der",
   type: "pkcs8",
 });
-const ed25519Public = crypto
-  .createPublicKey(ed25519)
-  .export({ format: "der", type: "spki" })
-  .subarray(-32)
-  .toString("base64");
+const ed25519Public = unpadded(
+  crypto.createPublicKey(ed25519).export({ format: "der", type: "spki" }).subarray(-32),
+);
 const curve25519 = crypto.createPrivateKey({
   key: Buffer.concat([Buffer.from("302e020100300506032b656e04220420", "hex"), Buffer.from(pickle.diffie_hellman_key)]),
   format: "der",
   type: "pkcs8",
 });
-const curve25519Public = crypto
-  .createPublicKey(curve25519)
-  .export({ format: "der", type: "spki" })
-  .subarray(-32)
-  .toString("base64");
+const curve25519Public = unpadded(
+  crypto.createPublicKey(curve25519).export({ format: "der", type: "spki" }).subarray(-32),
+);
 
 // Canonical JSON as defined by the Matrix spec: sorted keys, no whitespace.
 const canonical = (value) =>
@@ -92,9 +93,9 @@ const deviceKeys = {
   keys: { [`curve25519:${device}`]: curve25519Public, [`ed25519:${device}`]: ed25519Public },
   user_id: user,
 };
-const signature = crypto
-  .sign(null, Buffer.from(canonical(deviceKeys), "utf8"), ed25519)
-  .toString("base64");
+const signature = unpadded(
+  crypto.sign(null, Buffer.from(canonical(deviceKeys), "utf8"), ed25519),
+);
 const payload = {
   device_keys: {
     ...deviceKeys,

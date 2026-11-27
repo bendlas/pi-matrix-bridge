@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Matrix keys are base64 **without** padding. The repair upload initially sent the
+  padded form (`…dhx4=`): identical bytes, but every string comparison — Element's
+  and our own health check — then sees a different key, so Element keeps the
+  device listed as impossible to verify and our log reports `identity-mismatch`
+  between two identical fingerprints. Keys are now uploaded unpadded and
+  `sameKey()` compares them ignoring padding; mismatch details print the full
+  fingerprints instead of the same 12-character prefix twice.
 - A refused crypto snapshot now also deletes the in-process IndexedDB databases.
   fake-indexeddb lives in memory and survives a module reload, so moving the
   snapshot file aside was not enough: the next client reopened the previous

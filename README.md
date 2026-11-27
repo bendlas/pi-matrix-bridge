@@ -270,6 +270,11 @@ Rust machine refusing to re-upload device keys it already advertised once; run
 the crypto snapshot (`--dry-run` first if you want to see what it would upload —
 it only ever sends public keys and one signature).
 
+Matrix keys are base64 **without padding**. A padded key decodes to the same bytes
+and still breaks every comparison (Element's and ours), so the device is reported
+as unverifiable while both sides print the same prefix. `sameKey()` compares
+ignoring padding for exactly that reason.
+
 A snapshot is restored only if its recorded device id *and* Ed25519 identity match
 what the server currently publishes for that device: a deleted-and-recreated
 device comes back with no keys, so a pickle left over from the previous

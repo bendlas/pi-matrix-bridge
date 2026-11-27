@@ -312,7 +312,8 @@ export async function restoreCryptoStore(
     );
     return false;
   }
-  if (snapshot.ed25519 && snapshot.ed25519 !== options.ed25519) {
+  const normalizeKey = (value: string) => value.trim().replace(/=+$/, "");
+  if (snapshot.ed25519 && normalizeKey(snapshot.ed25519) !== normalizeKey(options.ed25519 ?? "")) {
     // Either the device was deleted and re-created (same id, new identity), or the
     // server never received our keys. Both mean this pickle cannot be used: its
     // one-time keys are not on the server, and uploading them again either

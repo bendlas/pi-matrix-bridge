@@ -7,6 +7,18 @@
  * kept syncing and snapshotting, so the log looked healthy while nobody could
  * establish an Olm session with it. These checks make that state loud.
  */
+/**
+ * Matrix keys are base64 without padding, but not every producer agrees (the SDK
+ * omits it, naive encoders add it). Compare the decoded bytes: two spellings of
+ * the same key are the same key, and a padding difference is not an identity
+ * mismatch.
+ */
+export function sameKey(a?: string, b?: string): boolean {
+  if (!a || !b) return false;
+  const normalize = (value: string) => value.trim().replace(/=+$/, "");
+  return normalize(a) === normalize(b);
+}
+
 export interface OwnDeviceKeys {
   ed25519?: string;
   curve25519?: string;
@@ -42,19 +54,18 @@ export function assessCryptoHealth(input: CryptoHealthInput): CryptoHealthProble
       detail: "the server has no device keys for this device (upload is failing)",
     };
   }
-  if (local.ed25519 && server.ed25519 && local.ed25519 !== server.ed25519) {
+  if (local.ed25519 && server.ed25519 && !sameKey(local.ed25519, server.ed25519)) {
     return {
       kind: "identity-mismatch",
       detail:
-        `local identity ${local.ed25519.slice(0, 12)}… ≠ server ${server.ed25519.slice(0, 12)}… ` +
+        `local identity ${local.ed25519} ≠ server ${server.ed25519} ` +
         "(peers encrypt to a key we cannot decrypt)",
     };
   }
-  if (local.curve25519 && server.curve25519 && local.curve25519 !== server.curve25519) {
+  if (local.curve25519 && server.curve25519 && !sameKey(local.curve25519, server.curve25519)) {
     return {
       kind: "identity-mismatch",
-      detail:
-        `local curve25519 ${local.curve25519.slice(0, 12)}… ≠ server ${server.curve25519.slice(0, 12)}…`,
+      detail: `local curve25519 ${local.curve25519} ≠ server ${server.curve25519}`,
     };
   }
   if (oneTimeKeyCount === 0) {
