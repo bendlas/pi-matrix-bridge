@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The bridge now checks E2EE health at connect and every 10 minutes, logging
+  `crypto health ok (one-time keys on server: 48)` or a warning naming the
+  failure: device keys missing on the server, local identity ≠ server identity,
+  or zero published one-time keys. Cause: the device id had been reused by a new
+  Olm account after the matrix-js-sdk switch, so every one-time-key upload was
+  rejected with "already exists" for 17 days — no Olm session could be
+  established and inbound messages could not be decrypted, while the sync loop
+  and the crypto snapshots kept looking healthy. Cleanup: drain the retired
+  identity's one-time keys (claim them as yourself) so the current account can
+  publish again.
 - Replies to a message that arrived mid-turn are routed back to the chat again.
   Such a message was handed to pi with `deliverAs: "followUp"`, which starts it
   as a separate turn *after* `turn_end` — and `turn_end` is where the reply is

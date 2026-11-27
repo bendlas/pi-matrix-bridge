@@ -226,6 +226,16 @@ options, `1a ~ note` adds a comment, `2: free text` answers with custom text and
 `/skip` skips the set. Anything that does not parse is forwarded to the agent as
 a normal message.
 
+### Crypto health
+
+`~/.pi/matrix-bridge-verify.log` gets a `crypto health …` line at connect and
+every 10 minutes: server one-time-key count, plus a warning when the device keys
+are missing server-side, when the local identity differs from the server's, or
+when no one-time keys are published (peers then cannot start an Olm session at
+all). One-time-key IDs are generated from a counter starting at 0, so **never
+reuse a device id with a new crypto store**: the old identity's keys stay on the
+server until claimed, and every upload of the new identity collides.
+
 ## Security
 
 - Config file: `~/.pi/matrix-bridge.json` (chmod 600 - owner read/write only)

@@ -14,6 +14,11 @@ import * as os from "os";
 import * as path from "path";
 import type { ChallengeAuth } from "../auth/challenge-auth.js";
 import type { ExternalMessage } from "../types.js";
+import {
+  assessCryptoHealth,
+  formatCryptoHealth,
+  type OwnDeviceKeys,
+} from "../crypto-health.js";
 import { CRYPTO_DB_PREFIX, CryptoStoreSnapshotter, restoreCryptoStore } from "./crypto-store.js";
 import type { ITransportProvider } from "./interface.js";
 import {
@@ -144,6 +149,8 @@ export class MatrixProvider implements ITransportProvider {
   private autoJoinAttempted = new Set<string>();
   private connectedAt = 0;
   private cryptoStore?: CryptoStoreSnapshotter;
+  /** Periodic E2EE health probe (own identity + published one-time keys). */
+  private cryptoHealthTimer?: ReturnType<typeof setInterval>;
   private verification?: VerificationManager;
   private verificationNotify?: VerificationNotify;
 
@@ -317,6 +324,74 @@ export class MatrixProvider implements ITransportProvider {
     logVerification(
       `connect: ready device=${this.deviceId ?? "?"} rooms=${this.joinedRooms.size}`,
     );
+
+    // Crypto can be broken while the sync loop looks perfectly healthy (a device
+    // id reused by a new Olm account once made every one-time-key upload fail for
+    // 17 days, silently). Check it, once now and then periodically.
+    void this.checkCryptoHealth();
+    this.cryptoHealthTimer = setInterval(() => void this.checkCryptoHealth(), 10 * 60_000);
+    this.cryptoHealthTimer.unref?.();
+  }
+
+  /**
+   * Compare the local crypto identity and one-time-key state with the server.
+   *
+   * Both halves matter: mismatched identity keys mean peers encrypt to keys we
+   * cannot use, and zero one-time keys mean peers cannot start an Olm session at
+   * all. Neither shows up in a sync success.
+   */
+  private async checkCryptoHealth(): Promise<void> {
+    const client = this.client;
+    if (!client) return;
+    const homeserverUrl = this.config.homeserverUrl;
+    const accessToken = this.config.accessToken;
+
+    const post = async <T>(path: string, body: unknown): Promise<T | undefined> => {
+      try {
+        const response = await fetch(`${homeserverUrl}${path}`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok) {
+          logVerification(`crypto health probe ${path} failed: HTTP ${response.status}`);
+          return undefined;
+        }
+        return (await response.json()) as T;
+      } catch (err) {
+        logVerification(`crypto health probe ${path} failed: ${(err as Error).message}`);
+        return undefined;
+      }
+    };
+
+    try {
+      const local: OwnDeviceKeys = (await client.getCrypto()?.getOwnDeviceKeys()) ?? {};
+      const upload = await post<{ one_time_key_counts?: Record<string, number> }>(
+        "/_matrix/client/v3/keys/upload",
+        {}
+      );
+      const query = await post<{
+        device_keys?: Record<string, Record<string, { keys?: Record<string, string> }>>;
+      }>("/_matrix/client/v3/keys/query", { device_keys: { [this.botUserId ?? ""]: [] } });
+
+      const deviceId = this.deviceId ?? "";
+      const serverEntry = query?.device_keys?.[this.botUserId ?? ""]?.[deviceId];
+      const server: OwnDeviceKeys | undefined = serverEntry?.keys
+        ? {
+            ed25519: serverEntry.keys[`ed25519:${deviceId}`],
+            curve25519: serverEntry.keys[`curve25519:${deviceId}`],
+          }
+        : undefined;
+
+      const count = upload?.one_time_key_counts?.signed_curve25519 ?? 0;
+      const problem = assessCryptoHealth({ local, server, oneTimeKeyCount: count });
+      logVerification(formatCryptoHealth(count, problem));
+    } catch (err) {
+      logVerification(`crypto health check failed: ${(err as Error).message}`);
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -336,6 +411,10 @@ export class MatrixProvider implements ITransportProvider {
 
   /** Stop crypto/verification/sync and release all per-connection state. */
   private async teardown(): Promise<void> {
+    if (this.cryptoHealthTimer) {
+      clearInterval(this.cryptoHealthTimer);
+      this.cryptoHealthTimer = undefined;
+    }
     this.verification?.dispose();
     this.verification = undefined;
 
