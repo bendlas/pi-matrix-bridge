@@ -20,6 +20,7 @@ import {
   type OwnDeviceKeys,
 } from "../crypto-health.js";
 import { CRYPTO_DB_PREFIX, CryptoStoreSnapshotter, restoreCryptoStore } from "./crypto-store.js";
+import { claimTransportSlot, releaseTransportSlot } from "../singleton.js";
 import type { ITransportProvider } from "./interface.js";
 import {
   extractUsername,
@@ -127,6 +128,15 @@ const STORAGE_DIR = path.join(os.homedir(), ".pi");
 const CRYPTO_SNAPSHOT_PATH = path.join(STORAGE_DIR, "matrix-bridge-crypto.json");
 
 /**
+ * Connected transports, keyed by type, on `global` so the registry survives a
+ * module reload — a fresh extension instance must see the client that is still
+ * running and stop it rather than pile a second one onto the same device.
+ */
+const activeTransports: Map<string, { disconnect: () => Promise<void> }> = ((
+  global as unknown as { __matrixBridgeActiveTransports?: Map<string, { disconnect: () => Promise<void> }> }
+).__matrixBridgeActiveTransports ??= new Map());
+
+/**
  * Matrix transport provider using matrix-js-sdk (Rust/WASM crypto).
  *
  * matrix-bot-sdk's Node crypto bindings cannot do interactive verification, so
@@ -186,6 +196,16 @@ export class MatrixProvider implements ITransportProvider {
     if (this._isConnected) return;
 
     const { homeserverUrl, accessToken } = this.config;
+
+    // One Matrix client per process. After a reload the module is new but the
+    // process is not, so the previous client must be stopped before this one
+    // opens the same device and crypto store.
+    await claimTransportSlot(
+      activeTransports,
+      this.type,
+      this,
+      () => logVerification("connect: stopping the previous client in this process")
+    );
 
     if (!homeserverUrl || !accessToken) {
       throw new Error("Matrix homeserver URL and access token required");
@@ -411,6 +431,7 @@ export class MatrixProvider implements ITransportProvider {
 
   /** Stop crypto/verification/sync and release all per-connection state. */
   private async teardown(): Promise<void> {
+    releaseTransportSlot(activeTransports, this.type, this);
     if (this.cryptoHealthTimer) {
       clearInterval(this.cryptoHealthTimer);
       this.cryptoHealthTimer = undefined;
@@ -437,6 +458,7 @@ export class MatrixProvider implements ITransportProvider {
     }
 
     this._isConnected = false;
+    logVerification(`disconnect: ${this.type} client stopped`);
     this.client = undefined;
     this.botUserId = undefined;
     this.botDeviceId = undefined;

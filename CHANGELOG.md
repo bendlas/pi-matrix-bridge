@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Only one Matrix client per process, enforced. After `/reload` the extension
+  module is new but the process, the PID and the global instance id are not, so
+  the lock's in-process layer (`owner !== instanceId`) let the fresh instance
+  connect while the previous client kept syncing — two clients on one device and
+  one IndexedDB crypto store. They regenerated and re-uploaded one-time-key ids
+  with different key material, which the server rejects with "already exists",
+  and neither could decrypt. `claimTransportSlot()` stops the previous client
+  before the new one starts; `disconnect` is logged now too (previously 8
+  connects and 0 disconnects were invisible in the log).
 - The bridge now checks E2EE health at connect and every 10 minutes, logging
   `crypto health ok (one-time keys on server: 48)` or a warning naming the
   failure: device keys missing on the server, local identity ≠ server identity,
