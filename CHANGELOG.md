@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Sessions are opened on demand.** A message for a room whose session pi-web
+  has stopped now resumes that session instead of waiting for it to be opened by
+  hand: the bridge asks the local session daemon to open it (`GET
+  /sessions/:id/status` over `~/.pi-web/sessiond.sock`), the session's extension
+  registers, and the queued message is delivered normally. Retries are limited
+  to one attempt per session per 30 s; without a daemon or when the open is
+  refused, the message stays queued with the previous notice.
+- **A process-wide bridge host** (`src/host.ts`). One Matrix client per process
+  multiplexes per-binding channels into the pi sessions that own them, so
+  several rooms can be served at once by different sessions without a second
+  Matrix device (two clients on one access token break E2EE). The host lives on
+  `global`, survives `/reload` and session teardown, queues messages for bound
+  sessions that are not loaded (flushed on `session_start`), and makes the
+  transport independent of any single session. Bindings are on disk, so after a
+  restart each room returns to its original session; only still-unbound rooms
+  are decided by connect order.
+- **Room ↔ pi session bindings** (`~/.pi/matrix-bridge-bindings.json`), 1:1 in
+  both directions. The first message a room sends binds it to the session that
+  serves the transport, but only when neither side is already associated;
+  otherwise the message is *not* delivered and the room is told who owns it.
+  `--force` rebinds and notifies every affected room; `/matrix-bridge binding`
+  shows this session's room, `/matrix-bridge bindings` lists all associations,
+  and `/session` + `/matrix-bridge status` report them too. Sessions are
+  identified by their transcript file, which is stable across restarts and
+  `/resume`.
+
+### Fixed
+- **Outbound replies are binding-checked.** A session's remembered "last room"
+  no longer outranks the association: every send verifies the room still belongs
+  to that session and is dropped (and logged) otherwise. Before, a session that
+  had once received a message kept posting into a room that had since been
+  rebound to a different session.
+- **Room ids are canonicalised.** `!room:server` and a hand-typed `room:server`
+  are the same room; both forms are normalised on bind, lookup, unbind and load,
+  and duplicate records for one room are merged on load. A binding typed without
+  the leading `!` used to leave the real room id unbound, so the next inbound
+  message auto-bound it to a second session.
+- **The interactive menu mirrors the slash commands.** `/matrix-bridge <cmd>`
+  and its menu entry run the same handler (`src/commands.ts`); the menu only
+  prompts for missing arguments. Binding commands and device verification are no
+  longer slash-only.
+- The transport lock no longer lets a second pi session take the connection
+  over. `instanceId` lived on `global`, so every extension instance in the
+  process shared it, layer 1 (`owner !== instanceId`) could never fire, and the
+  layer-2 PID check skips its own PID — every session's `session_start` therefore
+  acquired the lock and the newest session silently replaced the previous
+  session's Matrix client (`connect: stopping the previous client in this
+  process`). Messages then landed in whichever session had started last. The
+  owner is now the session identity (transcript file); the same session may
+  reconnect (e.g. `/reload`), a different one is refused, and `--force` is the
+  explicit takeover. `releaseLock()` is owner-scoped: the shutdown of an
+  unrelated session can no longer clear a live session's lock.
+
 ### Fixed
 - Matrix keys are base64 **without** padding. The repair upload initially sent the
   padded form (`…dhx4=`): identical bytes, but every string comparison — Element's

@@ -117,6 +117,12 @@ The user enters the code in the bot chat to become a trusted user.
 | `/matrix-bridge verify` | List pending device verifications (emoji/numeric SAS) |
 | `/matrix-bridge verify accept <id>` | Confirm the SAS values matched — completes verification |
 | `/matrix-bridge verify mismatch <id>` | Report that the SAS values did not match |
+| `/matrix-bridge connect` | Connect to Matrix. `--force` takes the connection over from another session |
+| `/matrix-bridge disconnect` | Disconnect |
+| `/matrix-bridge bind [room] [--force]` | Associate this session with a room (no room id = the last room that messaged this session) |
+| `/matrix-bridge unbind [room] [--force]` | Remove an association |
+| `/matrix-bridge binding` | Show this session's room |
+| `/matrix-bridge bindings` | List every room ↔ session association, and whether its session is loaded |
 | `/matrix-bridge verify cancel <id>` | Abort a verification |
 | `/matrix-bridge widget` | Toggle status widget on/off |
 | `/matrix-bridge toggletools` | Toggle tool call visibility in remote messages |
@@ -145,6 +151,101 @@ Any authorized user (not just admins) can also send:
 | Message | Description |
 |---|---|
 | `stop` | Interrupt the current turn. Also accepts `/stop` or `!stop`. |
+
+## Room ↔ session associations (bindings)
+
+A Matrix **device** is used by exactly one client — two clients on one access
+token regenerate one-time keys and break E2EE. So the bridge runs **one client
+per pi process** and multiplexes: each binding is its own channel into the
+session that owns it. Several rooms can therefore be live at the same time,
+each answered by its own pi session, without a second Matrix login.
+
+The client lives on a process-wide host (`src/host.ts`) rather than on a pi
+session runtime:
+
+- the first session in the process creates it; every other session (all pi-web
+  sessions, subsessions, a `/reload`) joins the same host,
+- stopping or reloading a session does not tear the Matrix connection down,
+- messages for a bound session that is not loaded are queued in memory and
+  flushed when that session is opened again.
+
+**1:1 by construction.** A room belongs to at most one session, and a session to
+at most one room. The association is stored in
+`~/.pi/matrix-bridge-bindings.json`:
+
+```json
+{
+  "version": 1,
+  "bindings": [
+    {
+      "roomId": "!abc:example.org",
+      "transport": "matrix",
+      "sessionFile": "/home/me/.pi/agent/sessions/--home-me-work--/2026-01-01T10-00-00_3f1c.jsonl",
+      "sessionId": "3f1c",
+      "sessionName": "Payments refactor",
+      "cwd": "/home/me/work",
+      "boundAt": "2026-01-01T10:02:11.000Z"
+    }
+  ]
+}
+```
+
+The **transcript file** is the session identity: it survives restarts, `/resume`
+and model changes, so after a restart every room goes back to the session it was
+bound to. Edit the file by hand if you prefer — duplicate claims are normalised
+to 1:1 on load (last record wins).
+
+**Automatic first bind.** A room with no association is bound to the session
+that established the bridge (the first session to connect in this process) —
+the only point where "which session" is decided by connect order. From then on
+the binding decides, not the connection.
+
+**Concurrent bindings.** Binds are per room:
+
+| situation | behaviour |
+|---|---|
+| room unbound, session free | bind, deliver |
+| room bound to a loaded session | deliver to that session |
+| room bound to an unloaded session | queue (max 32), tell the room, flush on open |
+| room bound to a session in another pi process | queued here; cross-process delivery is not implemented |
+
+**Rebinding.** `--force` moves both sides. Every affected room is told in chat:
+the room that gains a session (`🔗 Rebound … — previously …`) and the room that
+loses one (`🔗 Unbound … that session now serves …`). Nothing changes silently.
+
+**Auto-open instead of waiting.** A room bound to a session that pi-web has
+stopped does not have to wait for someone to click it: the bridge asks the local
+pi-web session daemon to open that session (`GET /sessions/:id/status`, which is
+the daemon's `getOrOpen` — it resumes the runtime without submitting a prompt).
+The session starts, its bridge extension registers with the host, and the queued
+message is delivered through the normal path, so routing, streaming and tool
+rendering all work. One open attempt per session at a time, retried at most every
+30 s. When there is no daemon (plain `pi`) or the open is refused (archived
+session, unknown cwd), the message stays queued and the room is told.
+
+**Outbound is binding-checked.** Replies go to a room only while this session owns
+it. If the room was rebound, the old session's streaming updates are dropped
+(`outbound dropped: …` in the log) instead of landing in the new owner's room —
+remembering where a message came from never outranks the association.
+
+**The interactive menu runs the same code.** `/matrix-bridge` opens a menu whose
+entries (Status, Configure, Bind, Unbind, Show binding, List associations,
+Verify…, Widget, Toggles, Help) call the handlers in `src/commands.ts`; the menu
+only supplies the arguments the slash command takes. Adding a subcommand means
+adding one entry there — the menu picks it up.
+
+**Inspect.** `/matrix-bridge binding` shows this session's room and which session
+holds the transport; `/matrix-bridge bindings` lists every association with
+whether its session is currently loaded; `/session` (asked from the chat)
+includes the room; `/matrix-bridge status` shows the transport owner, this
+session's room, the number of associations and the number of loaded sessions.
+
+**Transport ownership** is process-wide and sticky: a second pi session in the
+same process can no longer steal the connection (the lock used to be keyed by a
+process-global instance id, so it never blocked anything). `connect --force` is
+an explicit takeover across processes, and `/matrix-bridge disconnect` stops it.
+Stopping a pi session does neither: the host keeps running as long as the pi
+process does.
 
 ## Live streaming
 
