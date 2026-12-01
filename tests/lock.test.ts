@@ -3,6 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 
+const S1 = '/sessions/2026-01-01_aaa.jsonl';
+const S2 = '/sessions/2026-01-02_bbb.jsonl';
+
 describe('lock', () => {
   let tmpDir: string;
   const g = global as any;
@@ -30,118 +33,141 @@ describe('lock', () => {
     return await import('../src/lock');
   }
 
-  it('acquires lock and writes lock file', async () => {
+  const lockPath = () => join(tmpDir, '.pi', 'matrix-bridge.lock');
+
+  it('acquires lock and writes the owner to the lock file', async () => {
     const { acquireLock } = await importLock(tmpDir);
-    expect(acquireLock()).toBe(true);
+    expect(acquireLock({ owner: S1 })).toBe(true);
     expect(g.__matrixBridgeConnected).toBe(true);
 
-    // Verify lock file content
-    const lockPath = join(tmpDir, '.pi', 'matrix-bridge.lock');
-    const content = readFileSync(lockPath, 'utf-8');
-    const [pid, owner] = content.split(':');
-    expect(parseInt(pid, 10)).toBe(process.pid);
-    expect(owner).toBe(g.__matrixBridgeInstanceId);
+    const state = JSON.parse(readFileSync(lockPath(), 'utf-8'));
+    expect(state.pid).toBe(process.pid);
+    expect(state.owner).toBe(S1);
   });
 
-  it('allows same instance to re-acquire (idempotent)', async () => {
+  it('is idempotent for the same owner', async () => {
     const { acquireLock } = await importLock(tmpDir);
-    expect(acquireLock()).toBe(true);
-    expect(acquireLock()).toBe(true);
+    expect(acquireLock({ owner: S1 })).toBe(true);
+    expect(acquireLock({ owner: S1 })).toBe(true);
+    expect(g.__matrixBridgeOwner).toBe(S1);
   });
 
-  it('release clears global state and removes lock file', async () => {
-    const { acquireLock, releaseLock } = await importLock(tmpDir);
-    acquireLock();
+  it('lets the same session re-acquire from a fresh module (e.g. /reload)', async () => {
+    const first = await importLock(tmpDir);
+    first.acquireLock({ owner: S1 });
 
-    releaseLock();
+    vi.resetModules();
+    const second = await importLock(tmpDir);
+    expect(second.acquireLock({ owner: S1 })).toBe(true);
+  });
+
+  it('blocks a second pi session in the same process (layer 1)', async () => {
+    const first = await importLock(tmpDir);
+    expect(first.acquireLock({ owner: S1 })).toBe(true);
+
+    // Fresh module = a different extension instance, as in another pi session.
+    vi.resetModules();
+    const second = await importLock(tmpDir);
+    expect(second.acquireLock({ owner: S2 })).toBe(false);
+    expect(g.__matrixBridgeOwner).toBe(S1);
+  });
+
+  it('takes over from another session in the same process with force', async () => {
+    const first = await importLock(tmpDir);
+    first.acquireLock({ owner: S1 });
+
+    vi.resetModules();
+    const second = await importLock(tmpDir);
+    expect(second.acquireLock({ owner: S2, force: true })).toBe(true);
+    expect(g.__matrixBridgeOwner).toBe(S2);
+    expect(JSON.parse(readFileSync(lockPath(), 'utf-8')).owner).toBe(S2);
+  });
+
+  it('release clears state and removes the lock file', async () => {
+    const { acquireLock, releaseLock } = await importLock(tmpDir);
+    acquireLock({ owner: S1 });
+
+    releaseLock(S1);
     expect(g.__matrixBridgeConnected).toBe(false);
     expect(g.__matrixBridgeOwner).toBeUndefined();
-    expect(existsSync(join(tmpDir, '.pi', 'matrix-bridge.lock'))).toBe(false);
+    expect(existsSync(lockPath())).toBe(false);
   });
 
   it('acquire → release → re-acquire works', async () => {
     const { acquireLock, releaseLock } = await importLock(tmpDir);
 
-    expect(acquireLock()).toBe(true);
-    releaseLock();
-    expect(g.__matrixBridgeConnected).toBe(false);
-
-    // Should be able to re-acquire after release
-    expect(acquireLock()).toBe(true);
-    expect(g.__matrixBridgeConnected).toBe(true);
-    expect(existsSync(join(tmpDir, '.pi', 'matrix-bridge.lock'))).toBe(true);
+    expect(acquireLock({ owner: S1 })).toBe(true);
+    releaseLock(S1);
+    expect(acquireLock({ owner: S1 })).toBe(true);
+    expect(existsSync(lockPath())).toBe(true);
   });
 
-  it('blocks a different instance in the same process (layer 1)', async () => {
-    const { acquireLock } = await importLock(tmpDir);
-    acquireLock();
-
-    // Import a fresh module to get a different instanceId
-    vi.resetModules();
-    delete g.__matrixBridgeInstanceId;
-    const lock2 = await importLock(tmpDir);
-
-    // Layer 1: g.__matrixBridgeConnected is true, owner doesn't match new instanceId
-    expect(lock2.acquireLock()).toBe(false);
-  });
-
-  it('overwrites stale lock from dead process (layer 2)', async () => {
-    const piDir = join(tmpDir, '.pi');
-    mkdirSync(piDir, { recursive: true });
-    // Use PID 2^30 — well above any real PID on Linux/macOS
-    writeFileSync(join(piDir, 'matrix-bridge.lock'), '1073741824:stale-owner');
+  it('overwrites a stale lock from a dead process (layer 2)', async () => {
+    mkdirSync(join(tmpDir, '.pi'), { recursive: true });
+    // PID 2^30 — well above any real PID on Linux/macOS
+    writeFileSync(lockPath(), '1073741824:stale-owner');
 
     const { acquireLock } = await importLock(tmpDir);
-    expect(acquireLock()).toBe(true);
+    expect(acquireLock({ owner: S1 })).toBe(true);
+    expect(JSON.parse(readFileSync(lockPath(), 'utf-8')).owner).toBe(S1);
   });
 
   it('takes over a lock left by a previous incarnation reusing our PID', async () => {
-    const piDir = join(tmpDir, '.pi');
-    mkdirSync(piDir, { recursive: true });
-    // Same PID as us but an unknown owner: after a restart a container often
-    // reuses the same low PID (the session daemon is always PID 2 here), so this
-    // is a stale lock, not a second process. Refusing it wedges the bridge on
-    // every restart, silently.
-    writeFileSync(join(piDir, 'matrix-bridge.lock'), `${process.pid}:previous-incarnation`);
+    mkdirSync(join(tmpDir, '.pi'), { recursive: true });
+    // Same PID, unknown owner, and no in-process flag: a restart left this
+    // behind (containers reuse low PIDs — the session daemon is PID 2 here).
+    writeFileSync(lockPath(), `${process.pid}:previous-incarnation`);
 
     const { acquireLock } = await importLock(tmpDir);
-    expect(acquireLock()).toBe(true);
-    expect(readFileSync(join(piDir, 'matrix-bridge.lock'), 'utf-8')).toBe(
-      `${process.pid}:${g.__matrixBridgeInstanceId}`,
-    );
+    expect(acquireLock({ owner: S1 })).toBe(true);
+    expect(JSON.parse(readFileSync(lockPath(), 'utf-8')).owner).toBe(S1);
   });
 
-  it('blocks when another live process holds the lock (layer 2)', async () => {
-    const piDir = join(tmpDir, '.pi');
-    mkdirSync(piDir, { recursive: true });
+  it('blocks when another live process holds the lock', async () => {
+    mkdirSync(join(tmpDir, '.pi'), { recursive: true });
     // A parent process is always alive and is never us (PID 1 in containers).
     const livePid = process.ppid && process.ppid !== process.pid ? process.ppid : 1;
-    writeFileSync(join(piDir, 'matrix-bridge.lock'), `${livePid}:other-process`);
+    writeFileSync(
+      lockPath(),
+      JSON.stringify({ pid: livePid, owner: '/sessions/other.jsonl', instanceId: 'x', since: 'now' }),
+    );
 
-    // Layer 1 passes (no global flag set); layer 2 finds a live foreign PID.
     const { acquireLock } = await importLock(tmpDir);
-    expect(acquireLock()).toBe(false);
+    expect(acquireLock({ owner: S1 })).toBe(false);
   });
 
-  it('releaseLock is a no-op for non-owner', async () => {
+  it('takes over a live foreign process with force', async () => {
+    mkdirSync(join(tmpDir, '.pi'), { recursive: true });
+    const livePid = process.ppid && process.ppid !== process.pid ? process.ppid : 1;
+    writeFileSync(lockPath(), `${livePid}:other-process`);
+
+    const { acquireLock } = await importLock(tmpDir);
+    expect(acquireLock({ owner: S1, force: true })).toBe(true);
+  });
+
+  it('releaseLock is a no-op for a non-owner', async () => {
     const { acquireLock, releaseLock } = await importLock(tmpDir);
-    acquireLock();
+    acquireLock({ owner: S1 });
 
-    const realOwner = g.__matrixBridgeOwner;
-    g.__matrixBridgeOwner = 'someone-else';
-    releaseLock();
-
-    // Lock should still be held
-    g.__matrixBridgeOwner = realOwner;
+    releaseLock(S2);
     expect(g.__matrixBridgeConnected).toBe(true);
-    expect(existsSync(join(tmpDir, '.pi', 'matrix-bridge.lock'))).toBe(true);
+    expect(g.__matrixBridgeOwner).toBe(S1);
+    expect(existsSync(lockPath())).toBe(true);
+  });
+
+  it('defaults the owner to this module instance', async () => {
+    const { acquireLock, releaseLock, currentOwner } = await importLock(tmpDir);
+    expect(acquireLock()).toBe(true);
+    expect(currentOwner()).toMatch(/^instance:/);
+    releaseLock();
+    expect(g.__matrixBridgeConnected).toBe(false);
   });
 
   it('creates .pi directory if missing', async () => {
     const { acquireLock } = await importLock(tmpDir);
     expect(existsSync(join(tmpDir, '.pi'))).toBe(false);
 
-    acquireLock();
+    acquireLock({ owner: S1 });
     expect(existsSync(join(tmpDir, '.pi'))).toBe(true);
   });
 });
