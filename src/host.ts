@@ -1,6 +1,7 @@
 import { ChallengeAuth } from "./auth/challenge-auth.js";
 import { loadConfig, saveConfig } from "./config.js";
 import { bindingForRoom, loadBindings, sessionLabel, type BindingStore } from "./bindings.js";
+import { openSession } from "./piweb.js";
 import { logVerification } from "./transports/verification.js";
 import { TransportManager } from "./transports/manager.js";
 import { MatrixProvider } from "./transports/matrix.js";
@@ -54,6 +55,8 @@ export interface SessionEndpoint {
 /** Bound messages are held rather than dropped while their session is unloaded. */
 const MAX_QUEUED_PER_SESSION = 32;
 const QUEUE_NOTICE_INTERVAL_MS = 60_000;
+/** A session that just refused to open must not be asked again on every message. */
+const WAKE_RETRY_INTERVAL_MS = 30_000;
 
 export class BridgeHost {
   readonly transportManager = new TransportManager();
@@ -61,6 +64,9 @@ export class BridgeHost {
   readonly endpoints = new Map<string, SessionEndpoint>();
   private readonly hooks = new Map<string, HostHooks>();
   private readonly queued = new Map<string, ExternalMessage[]>();
+  /** Sessions currently being opened, so one message does not start N opens. */
+  private readonly waking = new Set<string>();
+  private readonly wakeAttemptedAt = new Map<string, number>();
   private readonly queueNoticedAt = new Map<string, number>();
   private matrix: MatrixProvider | undefined;
   private establishingSession: string | undefined;
@@ -261,18 +267,72 @@ export class BridgeHost {
       `chat event queued: room=${message.chatId} is bound to ${sessionFile}, which is not running (queue=${queue.length})`
     );
 
+    void this.openQueuedSession(sessionFile, binding, message, queue.length);
+  }
+
+  /**
+   * Open the session a room is bound to instead of letting the message wait.
+   *
+   * Opening is enough: the session runtime starts, its bridge extension
+   * registers with this host, and `register()` flushes the queue through the
+   * normal delivery path. The message is therefore never itself used as a
+   * prompt — that would either duplicate it or start a turn whose reply has no
+   * chat context to go back to.
+   */
+  private async openQueuedSession(
+    sessionFile: string,
+    binding: ReturnType<typeof bindingForRoom>,
+    message: ExternalMessage,
+    queueLength: number
+  ): Promise<void> {
+    const label = binding !== undefined ? sessionLabel(binding) : sessionFile;
+    const sessionId = binding?.sessionId;
+    const cwd = binding?.cwd;
+
     const now = Date.now();
-    const last = this.queueNoticedAt.get(sessionFile) ?? 0;
-    if (now - last < QUEUE_NOTICE_INTERVAL_MS) return;
-    this.queueNoticedAt.set(sessionFile, now);
+    const lastAttempt = this.wakeAttemptedAt.get(sessionFile) ?? 0;
+    const canTry =
+      sessionId !== undefined &&
+      cwd !== undefined &&
+      !this.waking.has(sessionFile) &&
+      now - lastAttempt >= WAKE_RETRY_INTERVAL_MS;
+
+    let result: "opened" | "unavailable" | "failed" | "skipped" = "skipped";
+    if (canTry) {
+      this.waking.add(sessionFile);
+      this.wakeAttemptedAt.set(sessionFile, now);
+      try {
+        result = await openSession({ sessionId, cwd });
+      } finally {
+        this.waking.delete(sessionFile);
+      }
+    }
+
+    // A successful open is followed by the session's own queue notice once it
+    // registers, so the room only needs to hear about the cases that wait.
+    if (result === "opened") {
+      this.queueNoticedAt.delete(sessionFile);
+      this.transportManager
+        .sendMessage(
+          message.chatId,
+          message.transport,
+          `⏳ pi session **${label}** was not running — starting it (${queueLength} message(s) waiting).`
+        )
+        .catch(() => {});
+      return;
+    }
+
+    if (Date.now() - (this.queueNoticedAt.get(sessionFile) ?? 0) < QUEUE_NOTICE_INTERVAL_MS) return;
+    this.queueNoticedAt.set(sessionFile, Date.now());
     this.transportManager
       .sendMessage(
         message.chatId,
         message.transport,
-        `⏳ pi session **${binding ? sessionLabel(binding) : sessionFile}** is not running — message queued (${queue.length} waiting). It is delivered when that session is opened.`
+        `⏳ pi session **${label}** is not running — message queued (${queueLength} waiting). It is delivered when that session is opened.`
       )
       .catch(() => {});
   }
+
 
   private noticeRefusal(roomId: string, transport: string, text: string): void {
     this.transportManager.sendMessage(roomId, transport, text).catch(() => {});
