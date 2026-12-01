@@ -1,7 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { ChallengeAuth } from "./auth/challenge-auth.js";
-import { loadConfig, saveConfig, shouldAutoConnect } from "./config.js";
+import { loadConfig, shouldAutoConnect } from "./config.js";
 import { extractTextFromMessage, extractThinkingFromMessage, formatAskQuestions, formatThinking, formatToolCall, formatToolResult, hasToolCalls, splitMessage } from "./formatting.js";
 import { answerHint, buildAskOutcome, parseAskAnswers, renderAskAnswersText } from "./ask.js";
 import { formatContextUsage } from "./formatting.js";
@@ -10,10 +9,12 @@ import { queueReason } from "./delivery.js";
 import { createPendingMessages } from "./pending-messages.js";
 import { logVerification } from "./transports/verification.js";
 import type { AskRequest } from "./ask.js";
-import { acquireLock, releaseLock } from "./lock.js";
-import { TransportManager } from "./transports/manager.js";
-import { MatrixProvider } from "./transports/matrix.js";
+import { bind, bindingForRoom, bindingForSession, loadBindings, resolveRoute, saveBindings, sessionLabel } from "./bindings.js";
+import type { RoomBinding } from "./bindings.js";
+import { getHost, type HostHooks } from "./host.js";
+import { acquireLock, readLockFile, releaseLock } from "./lock.js";
 import type { ExternalMessage, PendingRemoteChat, TransportStatus } from "./types.js";
+import { findBridgeCommand, type BridgeCommandContext, type CommandUI } from "./commands.js";
 import { openMainMenu } from "./ui/main-menu.js";
 import { createStatusWidget } from "./ui/status-widget.js";
 
@@ -65,10 +66,154 @@ interface StreamState {
  * Bridges Matrix into pi.
  */
 export default function (pi: ExtensionAPI): void {
-  const transportManager = new TransportManager();
+  // Process-wide: the Matrix client, its auth and every loaded session runtime
+  // live on the host, so a session being stopped or reloaded cannot take the
+  // connection (or another room's delivery) down with it.
+  const host = getHost();
+  const transportManager = host.transportManager;
+  const auth = host.auth;
   let pendingRemoteChat: PendingRemoteChat | null = null;
-  let auth: ChallengeAuth;
   let ctx: ExtensionContext;
+  let hooks: HostHooks | undefined;
+  /** Most recent chat this session saw, for a bare `/matrix-bridge bind`. */
+  let lastChat: { chatId: string; transport: string } | null = null;
+
+  /**
+   * Identity of this pi session for the 1:1 bindings: its transcript file,
+   * which survives restarts and `/resume`. Ephemeral sessions (no file) fall
+   * back to the session id, which is only as stable as the process.
+   */
+  function sessionKey(): string {
+    const file = ctx?.sessionManager?.getSessionFile?.();
+    if (file) return file;
+    return `session:${ctx?.sessionManager?.getSessionId?.() ?? "unknown"}`;
+  }
+
+  function sessionDisplayName(): string | undefined {
+    try {
+      return ctx.sessionManager.getSessionName();
+    } catch {
+      return undefined;
+    }
+  }
+
+  function sessionRequest() {
+    const key = sessionKey();
+    return {
+      sessionFile: key,
+      sessionId: ctx?.sessionManager?.getSessionId?.(),
+      sessionName: sessionDisplayName(),
+      cwd: ctx?.sessionManager?.getCwd?.(),
+    };
+  }
+
+  /** Owner recorded in the lock file (may be another process/session). */
+  function readLockOwner(): string | undefined {
+    try {
+      return readLockFile()?.owner;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Owner label for a lock owner string (session file or `instance:…`). */
+  function ownerLabel(owner: string | undefined): string {
+    if (!owner) return "none";
+    return owner.startsWith("session:") || owner.startsWith("instance:")
+      ? owner
+      : sessionLabel({ sessionFile: owner });
+  }
+
+  /** Send into a room, best-effort: a notice must never break routing. */
+  function noticeRoom(roomId: string, transport: string, text: string): void {
+    transportManager.sendMessage(roomId, transport, text).catch(() => {});
+  }
+
+  /**
+   * Outbound guard: only the session that currently owns a room may answer it.
+   *
+   * `lastChat` (and the streaming bookkeeping built on it) remembers where a
+   * message came from. That memory must not outrank the binding: if the room was
+   * rebound to another session meanwhile, this session's replies must stop here
+   * instead of landing in someone else's room.
+   */
+  function roomIsOurs(chatId: string): boolean {
+    const binding = bindingForRoom(loadBindings(), chatId);
+    return binding !== undefined && binding.sessionFile === sessionKey();
+  }
+
+  function sendTo(chatId: string, transport: string, text: string): Promise<string> {
+    if (!roomIsOurs(chatId)) {
+      logVerification(
+        `outbound dropped: room=${chatId} is no longer bound to this session (${sessionKey()})`
+      );
+      return Promise.resolve("");
+    }
+    return transportManager.sendMessage(chatId, transport, text);
+  }
+
+  /**
+   * Adapter that hands the shared subcommands (./commands.ts) everything they
+   * need from this session runtime. The interactive menu builds the same
+   * context, so menu and slash command run identical code.
+   */
+  function bridgeContext(context: ExtensionContext): BridgeCommandContext {
+    return {
+      ui: context.ui as unknown as CommandUI,
+      host,
+      transportManager,
+      auth,
+      updateWidget,
+      sessionKey,
+      sessionRequest,
+      lastChat: () => lastChat,
+      notifyRoom: noticeRoom,
+      interactive: false,
+    };
+  }
+
+  /** Last refusal notice per room, so retries do not spam the room. */
+  const refusalNoticedAt = new Map<string, number>();
+  const REFUSAL_NOTICE_INTERVAL_MS = 60_000;
+
+  function noticeRefusal(roomId: string, transport: string, text: string): void {
+    const now = Date.now();
+    const last = refusalNoticedAt.get(roomId);
+    if (last !== undefined && now - last < REFUSAL_NOTICE_INTERVAL_MS) return;
+    refusalNoticedAt.set(roomId, now);
+    noticeRoom(roomId, transport, text);
+  }
+
+  /**
+   * Decide who serves an inbound room message, creating the 1:1 association
+   * when both sides are free.
+   *
+   * The bridge holds one Matrix connection, so only the session that owns the
+   * transport can serve a room. A room bound to another session is therefore
+   * refused here (with a notice in the room) instead of being answered by the
+   * wrong session — which is what used to happen.
+   */
+  function routeInbound(
+    roomId: string,
+    transport: string
+  ): { deliver: true; binding: RoomBinding } | { deliver: false; binding: RoomBinding | undefined; reason: "foreign" | "conflict" } {
+    const key = sessionKey();
+    const store = loadBindings();
+    const decision = resolveRoute(store, roomId, key);
+
+    if (decision.action === "deliver") return { deliver: true, binding: decision.binding };
+    if (decision.action === "foreign") return { deliver: false, binding: decision.binding, reason: "foreign" };
+    if (decision.action === "session-busy") return { deliver: false, binding: decision.binding, reason: "conflict" };
+
+    const outcome = bind(store, { roomId, transport, ...sessionRequest() });
+    if (outcome.kind === "conflict") {
+      // Another process bound the room between the read and the write.
+      return { deliver: false, binding: outcome.conflicts[0], reason: "conflict" };
+    }
+    saveBindings(store);
+    logVerification(`binding created: room=${roomId} session=${key}`);
+    return { deliver: true, binding: outcome.binding };
+  }
 
   // Live streaming state — thinking and the response each get one message that's
   // edited in place as tokens arrive, so the user can read along and steer/stop.
@@ -136,6 +281,8 @@ export default function (pi: ExtensionAPI): void {
     const name = sm.getSessionName();
     if (name) lines.push(`Name: ${name}`);
     lines.push(`Status: ${ctx.isIdle() ? "idle" : "working"}`);
+    const binding = bindingForSession(loadBindings(), sessionKey());
+    lines.push(`Room: ${binding ? `${binding.transport}:${binding.roomId}` : "none"}`);
 
     return lines.join("\n");
   }
@@ -146,15 +293,6 @@ export default function (pi: ExtensionAPI): void {
    */
   function handleShutdown(): void {
     ctx.shutdown();
-  }
-
-  /**
-   * Save auth state to config
-   */
-  function saveAuthState(): void {
-    const config = loadConfig();
-    config.auth = auth.exportConfig();
-    saveConfig(config);
   }
 
   /**
@@ -172,7 +310,7 @@ export default function (pi: ExtensionAPI): void {
     if (!force && state.msgId && now - state.lastEditAt < STREAM_EDIT_THROTTLE_MS) return;
 
     if (!state.msgId) {
-      state.msgId = await transportManager.sendMessage(chat.chatId, chat.transport, text);
+      state.msgId = await sendTo(chat.chatId, chat.transport, text);
     } else {
       await transportManager.editMessage(chat.chatId, chat.transport, state.msgId, text);
     }
@@ -386,220 +524,270 @@ export default function (pi: ExtensionAPI): void {
     pi.sendUserMessage(`/${RELOAD_COMMAND}`, { expandPromptTemplates: true });
   });
 
-  pi.on("session_start", async (_event, context) => {
-    ctx = context;
+  /**
+   * Serve one inbound message for *this* session.
+   *
+   * The host already looked up the room's binding and only calls this
+   * endpoint for the session the room belongs to (or for an unbound room,
+   * where this endpoint creates the association).
+   */
+  async function handleInboundMessage(msg: ExternalMessage): Promise<void> {
+    lastChat = { chatId: msg.chatId, transport: msg.transport };
 
-    const config = loadConfig();
-
-    auth = new ChallengeAuth(
-      (code, username) => {
-        ctx.ui.notify(
-          `🔐 Challenge code for @${username}: ${code}`,
-          "info"
+    const route = routeInbound(msg.chatId, msg.transport);
+    if (!route.deliver) {
+      const session = ownerLabel(sessionKey());
+      if (route.reason === "foreign" && route.binding) {
+        logVerification(
+          `chat event refused: room=${msg.chatId} is bound to ${sessionLabel(route.binding)}`
         );
-      },
-      (message, level) => {
-        ctx.ui.notify(message, level);
-      },
-      async (_chatId, _message) => {
-        // Challenge notifications are sent via the transport's sendMessage
-      },
-      saveAuthState,
-      handleShutdown,
-      formatSessionInfo,
-    );
-
-    if (config.auth) {
-      auth.loadFromConfig(config.auth);
+        noticeRefusal(
+          msg.chatId,
+          msg.transport,
+          [
+            `🔗 This room belongs to pi session **${sessionLabel(route.binding)}**`,
+            route.binding.cwd ? ` (${route.binding.cwd})` : "",
+            `, but the Matrix connection is currently held by **${session}**. The message was not delivered.`,
+            "",
+            `Move the connection there with \`/matrix-bridge connect --force\` in that session,`,
+            `or take this room over with \`/matrix-bridge bind --force\` in the session holding the connection.`,
+          ].join("")
+        );
+      } else {
+        logVerification(
+          `chat event refused: session ${sessionKey()} is already bound to room ${route.binding?.roomId}`
+        );
+        noticeRefusal(
+          msg.chatId,
+          msg.transport,
+          [
+            `🔗 This room is not bound, and pi session **${session}** already serves`,
+            route.binding ? ` **${route.binding.transport}:${route.binding.roomId}**.` : " another room.",
+            " The message was not delivered.",
+            "",
+            "Run `/matrix-bridge bind --force` in this session to move it here.",
+          ].join("")
+        );
+      }
+      return;
     }
 
-    // Initialize the Matrix transport in the background (non-blocking)
-    (async () => {
-      if (config.matrix?.homeserverUrl && config.matrix?.accessToken) {
-        const matrixProvider = new MatrixProvider(config.matrix, auth);
-        matrixProvider.onVerificationNotification((message, level) => {
-          ctx.ui.notify(message, level);
-        });
-        transportManager.addTransport(matrixProvider);
-      }
+    // "stop" interrupts the current turn. Accept a bare word or a / or !
+    // prefix ("stop", "/stop", "!stop"). It's a reserved word for any
+    // authorized user (onMessage only fires post-auth) and is not forwarded
+    // to the agent.
+    const stripped = msg.content.trim().replace(/^[/!]/, "").toLowerCase();
+    if (stripped === "stop") {
+      if (!ctx.isIdle()) ctx.abort();
+      // Clear the typing indicator left over from the interrupted turn so the
+      // client stops showing the "thinking" animation immediately.
+      transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
+      transportManager
+        .sendMessage(msg.chatId, msg.transport, "⏹️ Stopped the current turn.")
+        .catch((err) =>
+          ctx.ui.notify(`Failed to send stop ack: ${(err as Error).message}`, "error")
+        );
+      return;
+    }
 
-      // Auto-connect if configured
-      const transports = transportManager.getAllTransports();
-      if (transports.length > 0 && shouldAutoConnect(config)) {
-        if (!acquireLock()) {
-          ctx.ui.notify("ℹ️ matrix-bridge: another instance is already connected — skipping auto-connect", "info");
-        } else {
-          try {
-            await transportManager.connectAll();
-            updateWidget();
-          } catch (err) {
-            releaseLock();
-            ctx.ui.notify(`⚠️ Some transports failed to connect: ${(err as Error).message}`, "warning");
-          }
-        }
-      }
-    })().catch(err => {
-      ctx.ui.notify(`❌ Transport initialization failed: ${err.message}`, "error");
-    });
-
-    transportManager.onMessage(async (msg) => {
-      // "stop" interrupts the current turn. Accept a bare word or a / or !
-      // prefix ("stop", "/stop", "!stop"). It's a reserved word for any
-      // authorized user (onMessage only fires post-auth) and is not forwarded
-      // to the agent.
-      const stripped = msg.content.trim().replace(/^[/!]/, "").toLowerCase();
-      if (stripped === "stop") {
-        if (!ctx.isIdle()) ctx.abort();
-        // Clear the typing indicator left over from the interrupted turn so the
-        // client stops showing the "thinking" animation immediately.
-        transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
-        transportManager
-          .sendMessage(msg.chatId, msg.transport, "⏹️ Stopped the current turn.")
-          .catch((err) =>
-            ctx.ui.notify(`Failed to send stop ack: ${(err as Error).message}`, "error")
-          );
-        return;
-      }
-
-      // Answers to an outstanding ask_user question set are delivered as the
-      // same custom message the browser form produces, so the agent and the web
-      // UI both see a submitted answer rather than stray chat text.
-      if (pendingAsk) {
-        const ask = pendingAsk;
-        const skip = stripped === "skip";
-        const answers = skip ? [] : parseAskAnswers(msg.content, ask);
-        if (skip || answers) {
-          const outcome = buildAskOutcome(
-            ask,
-            answers ?? [],
-            new Date().toISOString(),
-            skip ? "cancelled" : "submitted"
-          );
-          const reason = queueReason(ctx.isIdle(), compactionInFlight);
-          if (reason) {
-            // Submitting now would start a turn after this one ends, where the
-            // routing has already been cleared. Hold the outcome instead and
-            // submit it once the agent settles; the ask stays answered.
-            queuedAskOutcome = { outcome, chat: msg };
-            pendingAsk = null;
-            await transportManager
-              .sendMessage(
-                msg.chatId,
-                msg.transport,
-                reason === "compaction"
-                  ? "⏳ Compaction is running — answers held until it finishes."
-                  : "⏳ Answers held until the current turn finishes."
-              )
-              .catch(() => {});
-            return;
-          }
+    // Answers to an outstanding ask_user question set are delivered as the
+    // same custom message the browser form produces, so the agent and the web
+    // UI both see a submitted answer rather than stray chat text.
+    if (pendingAsk) {
+      const ask = pendingAsk;
+      const skip = stripped === "skip";
+      const answers = skip ? [] : parseAskAnswers(msg.content, ask);
+      if (skip || answers) {
+        const outcome = buildAskOutcome(
+          ask,
+          answers ?? [],
+          new Date().toISOString(),
+          skip ? "cancelled" : "submitted"
+        );
+        const reason = queueReason(ctx.isIdle(), compactionInFlight);
+        if (reason) {
+          // Submitting now would start a turn after this one ends, where the
+          // routing has already been cleared. Hold the outcome instead and
+          // submit it once the agent settles; the ask stays answered.
+          queuedAskOutcome = { outcome, chat: msg };
           pendingAsk = null;
-          submitAskOutcome(outcome, msg);
-          transportManager
+          await transportManager
             .sendMessage(
               msg.chatId,
               msg.transport,
-              `✅ ${skip ? "Skipped" : "Answers submitted"} (${outcome.answeredCount}/${outcome.questions.length} answered).`
+              reason === "compaction"
+                ? "⏳ Compaction is running — answers held until it finishes."
+                : "⏳ Answers held until the current turn finishes."
             )
-            .catch((err) =>
-              ctx.ui.notify(`Failed to send answer ack: ${(err as Error).message}`, "error")
-            );
+            .catch(() => {});
           return;
         }
-      }
-
-      // `!reload` / `/reload` from the chat reloads pi (extensions, skills,
-      // prompts). Acknowledge first: the reload tears this runtime down.
-      const command = chatCommand(msg.content);
-
-      if (command?.name === "compact") {
-        if (ctx.isIdle()) {
-          runCompaction(msg.chatId, msg.transport);
-        } else {
-          // Compacting mid-turn would race the running request; defer it.
-          compactRequestedFor = { chatId: msg.chatId, transport: msg.transport };
-          await transportManager
-            .sendMessage(msg.chatId, msg.transport, "🗜️ Compacting once this turn finishes…")
-            .catch(() => {});
-        }
+        pendingAsk = null;
+        submitAskOutcome(outcome, msg);
+        transportManager
+          .sendMessage(
+            msg.chatId,
+            msg.transport,
+            `✅ ${skip ? "Skipped" : "Answers submitted"} (${outcome.answeredCount}/${outcome.questions.length} answered).`
+          )
+          .catch((err) =>
+            ctx.ui.notify(`Failed to send answer ack: ${(err as Error).message}`, "error")
+          );
         return;
       }
+    }
 
-      if (command?.name === "steer") {
-        const instruction = command.arg.trim();
-        if (!instruction) {
-          await transportManager
-            .sendMessage(msg.chatId, msg.transport, "Usage: `!steer <instruction for the running turn>`")
-            .catch(() => {});
-          return;
-        }
-        if (compactionInFlight) {
-          pendingChatMessages.push({ ...msg, content: instruction });
-          await transportManager
-            .sendMessage(
-              msg.chatId,
-              msg.transport,
-              `⏳ Compaction is running — queued as a normal message (${pendingChatMessages.size()} waiting).`
-            )
-            .catch(() => {});
-          return;
-        }
-        if (ctx.isIdle()) {
-          // Nothing to steer into; deliver it rather than swallow it.
-          forwardToAgent({ ...msg, content: instruction });
-          await transportManager
-            .sendMessage(msg.chatId, msg.transport, "▶️ No turn running — sent as a normal message.")
-            .catch(() => {});
-          return;
-        }
-        pendingRemoteChat = {
-          chatId: msg.chatId,
-          transport: msg.transport,
-          username: msg.username,
-          messageId: msg.messageId,
-        };
-        logVerification("chat command: steer");
-        pi.sendUserMessage(`[📱 @${msg.username} via ${msg.transport}]: ${instruction}`, {
-          deliverAs: "steer",
-        });
+    // `!reload` / `/reload` from the chat reloads pi (extensions, skills,
+    // prompts). Acknowledge first: the reload tears this runtime down.
+    const command = chatCommand(msg.content);
+
+    if (command?.name === "compact") {
+      if (ctx.isIdle()) {
+        runCompaction(msg.chatId, msg.transport);
+      } else {
+        // Compacting mid-turn would race the running request; defer it.
+        compactRequestedFor = { chatId: msg.chatId, transport: msg.transport };
         await transportManager
-          .sendMessage(msg.chatId, msg.transport, "🎯 Steered into the running turn.")
+          .sendMessage(msg.chatId, msg.transport, "🗜️ Compacting once this turn finishes…")
+          .catch(() => {});
+      }
+      return;
+    }
+
+    if (command?.name === "steer") {
+      const instruction = command.arg.trim();
+      if (!instruction) {
+        await transportManager
+          .sendMessage(msg.chatId, msg.transport, "Usage: `!steer <instruction for the running turn>`")
           .catch(() => {});
         return;
       }
-
-      if (command?.name === "reload") {
-        const idle = ctx.isIdle();
-        logVerification(`chat command: ${RELOAD_COMMAND} (${idle ? "idle" : "mid-turn"})`);
-        // Await the ack: reload tears the transport down, and an un-awaited send
-        // is lost, leaving the room silent about a successful reload.
-        try {
-          await transportManager.sendMessage(
+      if (compactionInFlight) {
+        pendingChatMessages.push({ ...msg, content: instruction });
+        await transportManager
+          .sendMessage(
             msg.chatId,
             msg.transport,
-            idle
-              ? "🔄 Reloading the pi runtime…"
-              : "🔄 Reloading once this turn finishes…"
-          );
-        } catch (err) {
-          ctx.ui.notify(`Failed to send reload ack: ${(err as Error).message}`, "warning");
-        }
-        if (idle) {
-          pi.sendUserMessage(`/${RELOAD_COMMAND}`, { expandPromptTemplates: true });
-        } else {
-          // Mid-turn: the settled handler dispatches once the turn ends, so the
-          // reload cannot interrupt running work.
-          reloadRequested = true;
-        }
+            `⏳ Compaction is running — queued as a normal message (${pendingChatMessages.size()} waiting).`
+          )
+          .catch(() => {});
         return;
       }
+      if (ctx.isIdle()) {
+        // Nothing to steer into; deliver it rather than swallow it.
+        forwardToAgent({ ...msg, content: instruction });
+        await transportManager
+          .sendMessage(msg.chatId, msg.transport, "▶️ No turn running — sent as a normal message.")
+          .catch(() => {});
+        return;
+      }
+      pendingRemoteChat = {
+        chatId: msg.chatId,
+        transport: msg.transport,
+        username: msg.username,
+        messageId: msg.messageId,
+      };
+      logVerification("chat command: steer");
+      pi.sendUserMessage(`[📱 @${msg.username} via ${msg.transport}]: ${instruction}`, {
+        deliverAs: "steer",
+      });
+      await transportManager
+        .sendMessage(msg.chatId, msg.transport, "🎯 Steered into the running turn.")
+        .catch(() => {});
+      return;
+    }
 
-      forwardToAgent(msg);
-    });
+    if (command?.name === "reload") {
+      const idle = ctx.isIdle();
+      logVerification(`chat command: ${RELOAD_COMMAND} (${idle ? "idle" : "mid-turn"})`);
+      // Await the ack: reload tears this runtime down (the process-wide host and
+      // its transport survive), and an un-awaited send is lost, leaving the
+      // room silent about a successful reload.
+      try {
+        await sendTo(
+          msg.chatId,
+          msg.transport,
+          idle
+            ? "🔄 Reloading the pi runtime…"
+            : "🔄 Reloading once this turn finishes…"
+        );
+      } catch (err) {
+        ctx.ui.notify(`Failed to send reload ack: ${(err as Error).message}`, "warning");
+      }
+      if (idle) {
+        pi.sendUserMessage(`/${RELOAD_COMMAND}`, { expandPromptTemplates: true });
+      } else {
+        // Mid-turn: the settled handler dispatches once the turn ends, so the
+        // reload cannot interrupt running work.
+        reloadRequested = true;
+      }
+      return;
+    }
 
-    transportManager.onError((err, transport) => {
-      ctx.ui.notify(`❌ ${transport} error: ${err.message}`, "error");
-    });
+    forwardToAgent(msg);
+  }
+
+  pi.on("session_start", async (_event, context) => {
+    ctx = context;
+    lastChat = null;
+
+    // This session runtime joins the process-wide host. It gets only the
+    // messages of the room it is bound to; the host queues messages for bound
+    // sessions that are not loaded and flushes them on register().
+    hooks = {
+      notify: (message, level) => ctx.ui.notify(message, level ?? "info"),
+      shutdown: handleShutdown,
+      sessionInfo: formatSessionInfo,
+    };
+    const endpoint = {
+      sessionFile: sessionKey(),
+      sessionId: ctx.sessionManager.getSessionId(),
+      cwd: ctx.sessionManager.getCwd(),
+      name: sessionDisplayName,
+      deliver: (msg: ExternalMessage) => {
+        void handleInboundMessage(msg).catch((err) => {
+          ctx.ui.notify(`❌ Inbound routing failed: ${(err as Error).message}`, "error");
+        });
+      },
+    };
+    host.register(endpoint, hooks);
+
+    const config = loadConfig();
+    if (host.ensureMatrix() === undefined) {
+      updateWidget();
+      return;
+    }
+
+    // Auto-connect if configured and this process does not hold the connection
+    // yet. The transport is process-wide, so only the first session to ask
+    // connects; a later session never restarts or steals it.
+    if (host.isConnected) {
+      updateWidget();
+      return;
+    }
+    if (!shouldAutoConnect(config)) {
+      updateWidget();
+      return;
+    }
+    if (!acquireLock({ owner: sessionKey() })) {
+      const owner = readLockOwner();
+      logVerification(
+        `auto-connect skipped: transport owner is ${ownerLabel(owner)} — this session is ${ownerLabel(sessionKey())}`
+      );
+      ctx.ui.notify(
+        `ℹ️ matrix-bridge: ${ownerLabel(owner)} already holds the connection — skipping auto-connect here`,
+        "info"
+      );
+      updateWidget();
+      return;
+    }
+    try {
+      await host.connect(sessionKey());
+      updateWidget();
+    } catch (err) {
+      releaseLock(sessionKey());
+      ctx.ui.notify(`⚠️ Some transports failed to connect: ${(err as Error).message}`, "warning");
+    }
 
     updateWidget();
   });
@@ -732,7 +920,7 @@ export default function (pi: ExtensionAPI): void {
     if (!chat) return; // ask was not started from a chat turn
 
     try {
-      await transportManager.sendMessage(
+      await sendTo(
         chat.chatId,
         chat.transport,
         `${formatAskQuestions(ask as Parameters<typeof formatAskQuestions>[0])}\n\n${answerHint()}`
@@ -789,7 +977,7 @@ export default function (pi: ExtensionAPI): void {
       } else {
         // Nothing was streamed (e.g. a tool-only turn) — send it now, chunked.
         for (const chunk of splitMessage(fullText, 4000)) {
-          await transportManager.sendMessage(chat.chatId, chat.transport, chunk);
+          await sendTo(chat.chatId, chat.transport, chunk);
         }
       }
 
@@ -807,301 +995,41 @@ export default function (pi: ExtensionAPI): void {
   });
 
   /**
-   * Cleanup on session exit — release lock and disconnect transports
+   * Cleanup on session exit — leave the process-wide host, nothing else.
    */
   pi.on("session_shutdown", async (_event, _context) => {
-    await transportManager.disconnectAll();
-    releaseLock();
+    // Only this runtime leaves the host. The transport (and the lock) stay with
+    // the process so rooms bound to a session that is currently unloaded keep
+    // queueing instead of being dropped; /matrix-bridge disconnect is the
+    // explicit way to stop the connection.
+    if (hooks !== undefined) host.unregister(sessionKey(), hooks);
+    hooks = undefined;
   });
 
   /**
    * /matrix-bridge command - show status or manage connections
    */
   pi.registerCommand("matrix-bridge", {
-    description: "Manage the Matrix bridge (help|status|connect|disconnect|configure|verify|widget)",
+    description: "Manage the Matrix bridge (menu|help|status|connect|disconnect|bind|unbind|binding|bindings|configure|verify|widget)",
     handler: async (args: string, context) => {
       const parts = args.trim().split(/\s+/).filter(p => p.length > 0);
       const subcommand = parts[0] || "";
 
     // No subcommand → open interactive menu
     if (!subcommand || subcommand === "menu") {
-      await openMainMenu({
-        ui: context.ui,
-        transportManager,
-        auth,
-        updateWidget,
-      });
+      const { interactive: _slash, ...menuContext } = bridgeContext(context);
+      await openMainMenu(menuContext);
       return;
     }
 
-    switch (subcommand) {
-      case "help": {
-        const helpText = [
-          "━━━ Matrix Bridge Commands ━━━",
-          "",
-          "/matrix-bridge                   Open interactive menu",
-          "/matrix-bridge help              Show this help",
-          "/matrix-bridge status            Show connection and user status",
-          "/matrix-bridge connect           Connect to Matrix",
-          "/matrix-bridge disconnect        Disconnect from Matrix",
-          "/matrix-bridge configure matrix <homeserver-url> <access-token>",
-          "                              Configure Matrix (Element X, etc)",
-          "/matrix-bridge verify            List pending device verifications",
-          "/matrix-bridge verify accept <id>  Confirm SAS emoji match (verifies device)",
-          "/matrix-bridge verify mismatch <id>  Report SAS values did not match",
-          "/matrix-bridge verify cancel <id>  Abort a verification",
-          "/matrix-bridge verify start <device>  Start verification from the bridge",
-          "/matrix-bridge verify auto on|off  Auto-confirm SAS (beats the 60s timeout)",
-          "/matrix-bridge verify sign <device>  Cross-sign without SAS (needs recovery-key file)",
-          "/matrix-bridge widget            Toggle status widget on/off",
-          "/matrix-bridge toggletools       Toggle tool call visibility",
-          "/matrix-bridge togglethinking    Toggle live thinking (💭) visibility",
-          "",
-          "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-        ];
-        context.ui.notify(helpText.join("\n"), "info");
-        break;
-      }
-      case "connect":
-        if (!acquireLock()) {
-          context.ui.notify("⚠️ Another matrix-bridge instance is already connected. Run /matrix-bridge disconnect there first.", "warning");
-          break;
-        }
-        try {
-          await transportManager.connectAll();
-          context.ui.notify("✅ Connected to all configured transports", "info");
-          updateWidget();
-        } catch (err) {
-          releaseLock();
-          context.ui.notify(
-            `❌ Connection failed: ${(err as Error).message}`,
-            "error"
-          );
-        }
-        break;
-
-      case "disconnect": {
-        await transportManager.disconnectAll();
-        releaseLock();
-        context.ui.notify("🔌 Disconnected from all transports", "info");
-        updateWidget();
-        break;
-      }
-
-      case "configure": {
-        const platform = parts[1];
-        const token = parts.slice(2).join(" ");
-
-        if (!platform) {
-          context.ui.notify("Usage: /matrix-bridge configure <platform> [token/path]", "error");
-          return;
-        }
-
-        const config = loadConfig();
-
-        switch (platform.toLowerCase()) {
-          case "matrix": {
-            const matrixParts = token.split(/\s+/);
-            const homeserverUrl = matrixParts[0];
-            const matrixAccessToken = matrixParts.slice(1).join(" ");
-            if (!homeserverUrl || !matrixAccessToken) {
-              context.ui.notify("Usage: /matrix-bridge configure matrix <homeserver-url> <access-token>", "error");
-              return;
-            }
-
-            config.matrix = { homeserverUrl, accessToken: matrixAccessToken };
-            saveConfig(config);
-            const matrixProvider = new MatrixProvider(config.matrix, auth);
-            matrixProvider.onVerificationNotification((message, level) => {
-              context.ui.notify(message, level);
-            });
-            transportManager.addTransport(matrixProvider);
-            if (acquireLock()) {
-              try {
-                await matrixProvider.connect();
-                context.ui.notify("✅ Matrix configured and connected", "info");
-              } catch (err) {
-                releaseLock();
-                context.ui.notify(`⚠️ Matrix setup error: ${(err as Error).message}`, "error");
-              }
-            } else {
-              context.ui.notify("✅ Matrix configured (another instance is connected — run /matrix-bridge connect later)", "info");
-            }
-            updateWidget();
-            break;
-          }
-
-          default:
-            context.ui.notify(`❌ Unknown platform: ${platform}`, "error");
-        }
-        break;
-      }
-
-      case "verify": {
-        const transport = transportManager.getTransport("matrix");
-        if (!(transport instanceof MatrixProvider)) {
-          context.ui.notify("❌ Matrix is not configured. Run /matrix-bridge configure matrix first.", "error");
-          break;
-        }
-        if (!transport.isConnected) {
-          context.ui.notify("⚠️ Matrix is not connected. Run /matrix-bridge connect first.", "warning");
-          break;
-        }
-        if (!transport.encryptionEnabled) {
-          context.ui.notify("⚠️ E2EE is disabled for this transport — device verification is unavailable.", "warning");
-          break;
-        }
-
-        const action = parts[1] ?? "list";
-        const id = parts.slice(2).join(" ").trim();
-        try {
-          switch (action) {
-            case "list": {
-              const pending = transport.listVerifications();
-              if (pending.length === 0) {
-                context.ui.notify(
-                  [
-                    "No device verification in progress.",
-                    "Start one in Element: Settings → Sessions → select this session → Verify.",
-                    `(bridge device: ${transport.deviceId ?? "unknown"})`,
-                  ].join("\n"),
-                  "info",
-                );
-              } else {
-                const lines = ["━━━ Pending verifications ━━━"];
-                for (const v of pending) {
-                  lines.push(`${v.id}  ${v.userId} ${v.deviceId ?? ""}  [${v.phase}]`);
-                  if (v.emoji?.length) lines.push(`  emoji: ${v.emoji.join(" ")}`);
-                  if (v.decimal?.length) lines.push(`  numbers: ${v.decimal.join(" ")}`);
-                }
-                context.ui.notify(lines.join("\n"), "info");
-              }
-              break;
-            }
-            case "accept":
-              if (!id) {
-                context.ui.notify("Usage: /matrix-bridge verify accept <id>", "error");
-                break;
-              }
-              await transport.acceptVerification(id);
-              break;
-            case "start":
-              if (!id) {
-                context.ui.notify("Usage: /matrix-bridge verify start <deviceId>", "error");
-                break;
-              }
-              await transport.startVerification(id);
-              break;
-            case "auto": {
-              const value = id.toLowerCase();
-              if (value !== "on" && value !== "off") {
-                context.ui.notify("Usage: /matrix-bridge verify auto on|off", "error");
-                break;
-              }
-              transport.setVerificationAutoConfirm(value === "on");
-              break;
-            }
-            case "sign":
-              if (!id) {
-                context.ui.notify("Usage: /matrix-bridge verify sign <deviceId>", "error");
-                break;
-              }
-              await transport.crossSignDevice(id);
-              break;
-            case "mismatch":
-              if (!id) {
-                context.ui.notify("Usage: /matrix-bridge verify mismatch <id>", "error");
-                break;
-              }
-              await transport.mismatchVerification(id);
-              break;
-            case "cancel":
-              if (!id) {
-                context.ui.notify("Usage: /matrix-bridge verify cancel <id>", "error");
-                break;
-              }
-              await transport.cancelVerification(id);
-              break;
-            default:
-              context.ui.notify(
-                "Usage: /matrix-bridge verify [list|start <device>|auto on|off|sign <device>|accept <id>|mismatch <id>|cancel <id>]",
-                "warning",
-              );
-          }
-        } catch (err) {
-          context.ui.notify(`❌ ${(err as Error).message}`, "error");
-        }
-        break;
-      }
-
-      case "widget": {
-        const cfg2 = loadConfig();
-        cfg2.showWidget = cfg2.showWidget === false;
-        saveConfig(cfg2);
-        const widgetState = cfg2.showWidget !== false ? "shown" : "hidden";
-        context.ui.notify(`📊 Status widget ${widgetState}`, "info");
-        updateWidget();
-        break;
-      }
-
-      case "status": {
-        const stats = auth.getStats();
-        const status = transportManager.getStatus();
-        const lines = [
-          "━━━ Matrix Bridge Status ━━━",
-          "",
-          "Transports:",
-          ...status.map(
-            (s) => `  ${s.connected ? "●" : "○"} ${s.type}`
-          ),
-          "",
-          `Trusted Users: ${stats.trustedUsers}`,
-        ];
-
-        if (stats.trustedUsers > 0) {
-          for (const [transport, userIds] of Object.entries(stats.usersByTransport)) {
-            if (userIds.length > 0) {
-              lines.push(`  └─ ${transport}: ${userIds.join(", ")}`);
-            }
-          }
-        }
-
-        const matrixTransport = transportManager.getTransport("matrix");
-        if (matrixTransport instanceof MatrixProvider && matrixTransport.isConnected) {
-          lines.push("");
-          lines.push(`Device: ${matrixTransport.deviceId ?? "unknown"}`);
-          lines.push(`E2EE: ${matrixTransport.encryptionEnabled ? "on" : "off"}`);
-        }
-
-        lines.push("");
-        lines.push(`Channels: ${stats.channels}`);
-        lines.push("━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-
-        context.ui.notify(lines.join("\n"), "info");
-        break;
-      }
-
-      case "toggletools": {
-        const cfg3 = loadConfig();
-        cfg3.hideToolCalls = !cfg3.hideToolCalls;
-        saveConfig(cfg3);
-        const toolState = cfg3.hideToolCalls ? "hidden" : "shown";
-        context.ui.notify(`🔧 Tool calls ${toolState} in remote messages`, "info");
-        break;
-      }
-
-      case "togglethinking": {
-        const cfg4 = loadConfig();
-        cfg4.hideThinking = !cfg4.hideThinking;
-        saveConfig(cfg4);
-        const thinkingState = cfg4.hideThinking ? "hidden" : "shown";
-        context.ui.notify(`💭 Live thinking ${thinkingState} in remote messages`, "info");
-        break;
-      }
-      default:
-        context.ui.notify(`Unknown subcommand: ${subcommand}. Run /matrix-bridge help`, "warning");
-        break;
+    // Every shared subcommand lives in ./commands.ts, so the interactive menu
+    // and the slash command cannot drift apart.
+    const command = findBridgeCommand(subcommand);
+    if (command !== undefined) {
+      await command.run(parts.slice(1), bridgeContext(context));
+      return;
     }
+    context.ui.notify(`Unknown subcommand: ${subcommand}. Run /matrix-bridge help`, "warning");
     },
   });
 }

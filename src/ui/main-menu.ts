@@ -1,156 +1,89 @@
 /**
  * main-menu.ts — Interactive main menu for /matrix-bridge.
  *
- * Shows transport status in the title, with Connect, Configure, Widget, and Help.
+ * The menu is a thin front end over the shared command table in
+ * `../commands.ts`: every entry calls the exact same handler the slash command
+ * calls, and collects missing arguments with its `prompt()`. Nothing is
+ * reachable here that `/matrix-bridge <cmd>` cannot do, and nothing new needs to
+ * be added twice.
  */
 
-import type { ChallengeAuth } from "../auth/challenge-auth.js";
-import { loadConfig, saveConfig } from "../config.js";
-import { acquireLock, releaseLock } from "../lock.js";
-import type { TransportManager } from "../transports/manager.js";
-import { MatrixProvider } from "../transports/matrix.js";
+import {
+  findBridgeCommand,
+  menuCommands,
+  type BridgeCommand,
+  type BridgeCommandContext,
+} from "../commands.js";
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
-export type MenuUI = {
-  select(title: string, options: string[]): Promise<string | undefined>;
-  input(title: string, placeholder?: string): Promise<string | undefined>;
-  notify(message: string, type: "info" | "warning" | "error"): void;
-};
+/** Everything except `interactive`, which the menu sets itself. */
+export type MenuContext = Omit<BridgeCommandContext, "interactive">;
 
-export interface MenuContext {
-  ui: MenuUI;
-  transportManager: TransportManager;
-  auth: ChallengeAuth;
-  updateWidget: () => void;
-}
+type MenuChoice = { label: string; run: () => Promise<void> };
 
 // ── Status ──────────────────────────────────────────────────────────────────
 
-function getStatusLine(mctx: MenuContext): string {
-  const status = mctx.transportManager.getStatus();
-  const stats = mctx.auth.getStats();
+function getStatusLine(ctx: MenuContext): string {
+  const status = ctx.transportManager.getStatus();
+  const stats = ctx.auth.getStats();
 
-  if (status.length === 0) {
-    return "No transports configured";
-  }
+  if (status.length === 0) return "No transports configured";
 
-  const transportLines = status
-    .map((s) => `  ${s.connected ? "●" : "○"} ${s.type}`)
-    .join("\n");
+  const transportLines = status.map((s) => `  ${s.connected ? "●" : "○"} ${s.type}`).join("\n");
+  const lines = [transportLines, `  Trusted users: ${stats.trustedUsers}`];
 
-  return `${transportLines}\n  Trusted users: ${stats.trustedUsers}`;
-}
-
-// ── Help ────────────────────────────────────────────────────────────────────
-
-function showHelp(mctx: MenuContext): void {
-  mctx.ui.notify(
-    "Subcommands:\n" +
-    "  /matrix-bridge status                — show connection status\n" +
-    "  /matrix-bridge connect               — connect all transports\n" +
-    "  /matrix-bridge disconnect            — disconnect all transports\n" +
-    "  /matrix-bridge configure <platform>  — set up a transport\n" +
-    "  /matrix-bridge widget                — toggle status widget",
-    "info",
-  );
+  const own = ctx.sessionKey();
+  const bindings = ctx.host.endpoints.size;
+  lines.push(`  Loaded sessions: ${bindings}  (this: ${own.split("/").pop() ?? own})`);
+  return lines.join("\n");
 }
 
 // ── Actions ─────────────────────────────────────────────────────────────────
 
-async function doConnect(mctx: MenuContext): Promise<void> {
-  if (!acquireLock()) {
-    mctx.ui.notify("⚠️ Another instance is already connected.", "warning");
-    return;
-  }
-  try {
-    await mctx.transportManager.connectAll();
-    mctx.ui.notify("✅ Connected to all configured transports", "info");
-    mctx.updateWidget();
-  } catch (err) {
-    releaseLock();
-    mctx.ui.notify(`❌ Connection failed: ${(err as Error).message}`, "error");
-  }
+async function runCommand(command: BridgeCommand, ctx: MenuContext): Promise<void> {
+  const full = { ...ctx, interactive: true } as BridgeCommandContext;
+  const args = command.prompt === undefined ? [] : await command.prompt(full);
+  if (args === undefined) return; // cancelled
+  await command.run(args, full);
 }
 
-async function doDisconnect(mctx: MenuContext): Promise<void> {
-  await mctx.transportManager.disconnectAll();
-  releaseLock();
-  mctx.ui.notify("🔌 Disconnected from all transports", "info");
-  mctx.updateWidget();
-}
-
-async function doConfigure(mctx: MenuContext): Promise<void> {
-  const config = loadConfig();
-
-  const homeserverUrl = await mctx.ui.input("Matrix homeserver URL (e.g. https://matrix.org)");
-  if (!homeserverUrl) return;
-  const accessToken = await mctx.ui.input("Matrix access token");
-  if (!accessToken) return;
-  config.matrix = { homeserverUrl, accessToken };
-  saveConfig(config);
-  const provider = new MatrixProvider(config.matrix, mctx.auth);
-  mctx.transportManager.addTransport(provider);
-  if (acquireLock()) {
-    try {
-      await provider.connect();
-      mctx.ui.notify("✅ Matrix configured and connected", "info");
-    } catch (err) {
-      releaseLock();
-      mctx.ui.notify(`⚠️ Matrix setup error: ${(err as Error).message}`, "error");
-    }
-  } else {
-    mctx.ui.notify("✅ Matrix configured (another instance is connected — run /matrix-bridge connect later)", "info");
-  }
-  mctx.updateWidget();
-}
-
-function doToggleWidget(mctx: MenuContext): void {
-  const cfg = loadConfig();
-  cfg.showWidget = cfg.showWidget === false;
-  saveConfig(cfg);
-  const state = cfg.showWidget !== false ? "shown" : "hidden";
-  mctx.ui.notify(`📊 Status widget ${state}`, "info");
-  mctx.updateWidget();
+async function doConnectAction(ctx: MenuContext): Promise<void> {
+  const connected = ctx.transportManager.getStatus().some((s) => s.connected);
+  const command = findBridgeCommand(connected ? "disconnect" : "connect");
+  if (command === undefined) return;
+  await runCommand(command, ctx);
 }
 
 // ── Main menu ───────────────────────────────────────────────────────────────
 
-export async function openMainMenu(mctx: MenuContext): Promise<void> {
-  const mainMenu = async (): Promise<void> => {
-    const statusLine = getStatusLine(mctx);
-    const title = `Matrix Bridge\n${statusLine}`;
+export async function openMainMenu(ctx: MenuContext): Promise<void> {
+  const menu = async (): Promise<void> => {
+    const connected = ctx.transportManager.getStatus().some((s) => s.connected);
 
-    const anyConnected = mctx.transportManager.getStatus().some((s) => s.connected);
-
-    const choices = [
-      anyConnected ? "Disconnect" : "Connect",
-      "Configure",
-      "Widget",
-      "Help",
+    const choices: MenuChoice[] = [
+      {
+        label: connected ? "Disconnect" : "Connect",
+        run: () => doConnectAction(ctx),
+      },
     ];
 
-    const choice = await mctx.ui.select(title, choices);
-    if (!choice) return;
-
-    switch (choice) {
-      case "Connect":
-        await doConnect(mctx);
-        break;
-      case "Disconnect":
-        await doDisconnect(mctx);
-        break;
-      case "Configure":
-        await doConfigure(mctx);
-        break;
-      case "Widget":
-        doToggleWidget(mctx);
-        break;
-      case "Help":
-        showHelp(mctx);
-        break;
+    for (const command of menuCommands()) {
+      // Connection entries are the single dynamic Connect/Disconnect row above.
+      if (command.name === "connect" || command.name === "disconnect") continue;
+      choices.push({ label: command.menu ?? command.name, run: () => runCommand(command, ctx) });
     }
-    return mainMenu();
+
+    const title = `Matrix Bridge\n${getStatusLine(ctx)}`;
+    const picked = await ctx.ui.select(title, choices.map((c) => c.label));
+    if (!picked) return;
+
+    const choice = choices.find((c) => c.label === picked);
+    if (choice === undefined) return;
+
+    await choice.run();
+    return menu();
   };
-  await mainMenu();
+
+  await menu();
 }
